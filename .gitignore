@@ -1,0 +1,59 @@
+# Operating systems
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors and IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+*.code-workspace
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+
+# Runtime data
+mydiary.db
+mydiary.db-wal
+mydiary.db-shm
+token.json
+client_secrets.json
+google-services.json
+drive_folder.json
+drive_sync.json
+
+# Gradle / Android
+.gradle/
+.kotlin/
+build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Compiled output
+*.apk
+*.aab
+*.class
+*.pyc
+*.log
