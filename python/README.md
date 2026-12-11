@@ -8,6 +8,8 @@ machine and sync to your other devices through Google Drive.
 - **Storage**: one SQLite file, `mydiary.db`, next to `main.py`
 - **Encryption**: optional password protection for titles and entry text
 - **Import**: bring a password-protected Word diary across, once, on purpose
+- **Export**: write every entry to Word, PDF or CSV, with a search/date scope and
+  per-format options
 - **Browse**: searchable, sortable list on the left; editor on the right
 - **Statistics**: word counts by year / month / day, with totals, averages and
   working column sorting
@@ -123,6 +125,43 @@ arrive.
 The importer needs `python-docx` and `msoffcrypto-tool`, which are in
 `requirements.txt` along with everything else.
 
+## Exporting the diary
+
+*Export…* on the toolbar (`Ctrl+Shift+E`) writes the diary to a file without
+changing the database. The export is a snapshot of the entries as they are now,
+and an exported file is **never encrypted**, even when the diary itself is
+password protected. The dialog says so before anything is written.
+
+Choose the **file type** first:
+
+| Format | What is written | Options |
+| --- | --- | --- |
+| Word (`.docx`) | A heading per entry, body text beneath it | Title, font, size, page size, margin, page break per entry, word counts, created/updated times |
+| PDF (`.pdf`) | The same document, rendered with Qt's own PDF writer | Same as Word, no extra library needed |
+| CSV (`.csv`) | One row per entry, UTF-8 with a BOM so Excel reads CJK correctly | Columns, delimiter (comma / semicolon / tab), header row |
+
+**Scope** controls which entries are included:
+
+- *All entries* — the whole diary.
+- *Current search results* — whatever the sidebar search and date filter show
+  when the dialog opens.
+- *Date range* — a start and end date.
+
+Entries are ordered by date, title or word count, in either direction. Entries
+with neither a title nor text are skipped unless the dialog's option is turned
+on. The live summary at the bottom shows exactly how many entries and words will
+be written, and *Export* is disabled when there is nothing to export.
+
+Word output uses the same `YYYY-MM-DD title` **Heading 2** format the importer
+expects, so an exported `.docx` can be imported straight back. Exported files are
+plain text; the diary password protects the database, not the file that leaves
+it.
+
+Export settings and the last output folder are remembered in `QSettings`. A
+large PDF runs on a worker thread so the window stays responsive, and choosing an
+existing file asks before replacing it.
+
+
 ## Appearance
 
 The theme is monochrome: black text on white, with a scale of greys for borders,
@@ -214,6 +253,7 @@ Toolbar buttons, left to right:
 | --- | --- |
 | New Entry | Start a new entry, dated today |
 | Statistics | Open the statistics window |
+| Export... | Write the diary to Word, PDF or CSV |
 | Random Entry | Jump to a random existing entry |
 | Settings... | Font, size and line spacing for the title and body, with a preview |
 | Upload | Replace the cloud database with this device's copy |
@@ -234,7 +274,8 @@ badge next to Save.
 
 ### Dialogs scroll as a whole
 
-Every dialog - Statistics, Import, Sync, Password, Settings - puts its content in
+Every dialog - Statistics, Import, Export, Sync, Password, Settings - puts its
+content in
 a scrolling area with the buttons pinned underneath, so a window that is too small
 for its content scrolls instead of crushing it. This is what stops the Breakdown
 table from collapsing to one or two rows: it asks for the height it needs, and if
@@ -457,7 +498,7 @@ download you are not sure about.
 
 ## Tests
 
-308 tests, no network or credentials required:
+347 tests, no network or credentials required:
 
 ```bash
 python test.py   # everything (set QT_QPA_PLATFORM=offscreen)
@@ -487,13 +528,15 @@ four files, grouped by layer rather than by feature:
 ```
 python/
 ├── main.py              paths, DiaryEntry, AES-256-GCM, SQLite storage,
-│                        statistics, Google Drive sync, Word import, and the
-│                        application entry point (`--screenshot` grabs the
-│                        windows instead of running them)
-├── ui.py                every widget: main window, statistics, import window,
-│                        password / settings / sync dialogs, palette and fonts
+│                        statistics, Google Drive sync, Word import,
+│                        Word/PDF/CSV export, and the application entry
+│                        point (`--screenshot` grabs the windows instead of
+│                        running them)
+├── ui.py                every widget: main window, statistics, import and
+│                        export windows, password / settings / sync dialogs,
+│                        palette and fonts
 ├── import_word.py       one-off Word import; run with main.py closed
-├── test.py              all 308 tests
+├── test.py              all 347 tests
 └── requirements.txt
 
 mydiary.db                       created on first launch
@@ -521,5 +564,6 @@ for it — each module kept its original section header as a comment:
 | `Ctrl+R` | Random entry |
 | `Ctrl+D` | Delete the current entry |
 | `Ctrl+E` | Statistics |
+| `Ctrl+Shift+E` | Export |
 | `Ctrl+U` | Upload |
 | `Ctrl+Shift+D` | Download |

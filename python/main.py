@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import base64
 import io
 import json
-import msoffcrypto
 import os
 import re
 import shutil
@@ -33,17 +32,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from docx import Document
-from docx.document import Document
-from docx.oxml.ns import qn
-from docx.table import Table
-from docx.text.paragraph import Paragraph
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
-from msoffcrypto.exceptions import DecryptionError, FileFormatError, InvalidKeyError, ParseError
 from pathlib import Path
 
 
@@ -2303,6 +2291,591 @@ __all__ = [
     "read_and_plan",
     "read_entries",
     "run_import",
+]
+
+
+# --------------------------------------------------------------------------
+# export.py
+# --------------------------------------------------------------------------
+
+"""Export the diary to Word, PDF or CSV.
+
+The exporter works from the entries already in memory, so it needs no database
+access and no UI. Word and PDF both keep each entry's ``YYYY-MM-DD`` heading as a
+Word ``Heading 2`` paragraph, which means an exported ``.docx`` can be imported
+straight back with :func:`read_entries`: the export is another way of reading the
+diary, not a one-way door.
+
+PDF rendering goes through Qt's own ``QPdfWriter`` and ``QTextDocument``, so no
+PDF library has to be installed. CSV is written with the standard library and
+``utf-8-sig``, which is what makes Excel open a Chinese export correctly.
+
+Exports are always plain text. A password protects the database, never the file
+that leaves it, which is why the dialog warns about this before writing.
+"""
+
+
+import csv
+import html
+from dataclasses import dataclass
+from pathlib import Path
+
+from docx import Document
+from docx.shared import Inches, Mm, Pt, RGBColor
+from PySide6.QtCore import QMarginsF
+from PySide6.QtGui import (
+    QFont,
+    QPageLayout,
+    QPageSize,
+    QPdfWriter,
+    QTextBlockFormat,
+    QTextCursor,
+    QTextDocument,
+    QTextFormat,
+)
+
+
+FORMAT_DOCX = "docx"
+FORMAT_PDF = "pdf"
+FORMAT_CSV = "csv"
+FORMATS = (FORMAT_DOCX, FORMAT_PDF, FORMAT_CSV)
+
+FORMAT_LABELS = {
+    FORMAT_DOCX: "Word document (.docx)",
+    FORMAT_PDF: "PDF document (.pdf)",
+    FORMAT_CSV: "CSV spreadsheet (.csv)",
+}
+
+FORMAT_EXTENSIONS = {
+    FORMAT_DOCX: ".docx",
+    FORMAT_PDF: ".pdf",
+    FORMAT_CSV: ".csv",
+}
+
+SCOPE_ALL = "all"
+SCOPE_FILTERED = "filtered"
+SCOPE_RANGE = "range"
+EXPORT_SCOPES = (SCOPE_ALL, SCOPE_FILTERED, SCOPE_RANGE)
+
+EXPORT_SORT_DATE_ASC = "date_asc"
+EXPORT_SORT_DATE_DESC = "date_desc"
+EXPORT_SORT_TITLE_ASC = "title_asc"
+EXPORT_SORT_TITLE_DESC = "title_desc"
+EXPORT_SORT_WORDS_ASC = "words_asc"
+EXPORT_SORT_WORDS_DESC = "words_desc"
+
+EXPORT_SORTS = (
+    EXPORT_SORT_DATE_ASC,
+    EXPORT_SORT_DATE_DESC,
+    EXPORT_SORT_TITLE_ASC,
+    EXPORT_SORT_TITLE_DESC,
+    EXPORT_SORT_WORDS_ASC,
+    EXPORT_SORT_WORDS_DESC,
+)
+
+PAGE_A4 = "a4"
+PAGE_LETTER = "letter"
+PAGE_SIZES = (PAGE_A4, PAGE_LETTER)
+
+CSV_DATE = "date"
+CSV_TITLE = "title"
+CSV_BODY = "body"
+CSV_WORDS = "words"
+CSV_CREATED = "created_at"
+CSV_UPDATED = "updated_at"
+
+CSV_COLUMNS = (CSV_DATE, CSV_TITLE, CSV_BODY, CSV_WORDS, CSV_CREATED, CSV_UPDATED)
+CSV_LABELS = {
+    CSV_DATE: "Date",
+    CSV_TITLE: "Title",
+    CSV_BODY: "Body",
+    CSV_WORDS: "Words",
+    CSV_CREATED: "Created",
+    CSV_UPDATED: "Updated",
+}
+DEFAULT_CSV_COLUMNS = (CSV_DATE, CSV_TITLE, CSV_BODY, CSV_WORDS)
+
+CSV_COMMA = ","
+CSV_SEMICOLON = ";"
+CSV_TAB = "\t"
+CSV_DELIMITERS = (CSV_COMMA, CSV_SEMICOLON, CSV_TAB)
+
+# Used when the caller does not supply a font stack. The CJK faces mirror the
+# ones the editor uses, so an export on a Chinese or Japanese system does not
+# come out with empty boxes where the text should be.
+DEFAULT_FONT_FAMILIES = (
+    "Arial",
+    "Helvetica",
+    "Liberation Sans",
+    "Segoe UI",
+    "DejaVu Sans",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "SimSun",
+)
+
+DEFAULT_FONT_SIZE = 11
+MIN_FONT_SIZE = 8
+MAX_FONT_SIZE = 24
+DEFAULT_MARGIN_MM = 18.0
+MAX_MARGIN_MM = 60.0
+
+# Colour for the small notes under an entry heading (word count, timestamps).
+DOCX_NOTE_COLOR = RGBColor(0x5A, 0x5A, 0x5A)
+
+
+class ExportError(Exception):
+    """A problem the caller can report to the user as-is."""
+
+
+@dataclass
+class ExportOptions:
+    """Everything the exporter needs to know besides the entries themselves."""
+
+    fmt: str = FORMAT_DOCX
+    scope: str = SCOPE_ALL
+    #: Ids to keep for :data:`SCOPE_FILTERED`; ``None`` means every entry.
+    entry_ids: set[str] | None = None
+    date_from: str = ""
+    date_to: str = ""
+    sort: str = EXPORT_SORT_DATE_ASC
+    include_empty: bool = False
+
+    document_title: str = APP_NAME
+    include_summary: bool = True
+    font_families: tuple[str, ...] = DEFAULT_FONT_FAMILIES
+    font_size: int = DEFAULT_FONT_SIZE
+
+    page_size: str = PAGE_A4
+    margin_mm: float = DEFAULT_MARGIN_MM
+    page_break: bool = False
+    show_word_count: bool = False
+    show_metadata: bool = False
+
+    delimiter: str = CSV_COMMA
+    header: bool = True
+    columns: tuple[str, ...] = DEFAULT_CSV_COLUMNS
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    """What was written, for the confirmation the UI shows."""
+
+    path: Path
+    fmt: str
+    entries: int
+    words: int
+
+
+# --------------------------------------------------------------- selection
+
+
+def select_entries(entries, options: ExportOptions | None = None) -> list[DiaryEntry]:
+    """Apply the scope, the empty-entry rule and the sort order.
+
+    ``entries`` may be the id-keyed mapping the app keeps or any iterable of
+    :class:`DiaryEntry` objects. Nothing is written and no file is touched, so
+    the dialog can call this on every control change to show a live count.
+    """
+    options = options or ExportOptions()
+    if options.scope not in EXPORT_SCOPES:
+        raise ExportError(f"Unknown export scope: {options.scope!r}")
+
+    if isinstance(entries, dict):
+        values = list(entries.values())
+    else:
+        values = list(entries)
+
+    if options.scope == SCOPE_FILTERED:
+        allowed = set(options.entry_ids or ())
+        values = [entry for entry in values if entry.id in allowed]
+    elif options.scope == SCOPE_RANGE:
+        start = _range_boundary(options.date_from, "start")
+        end = _range_boundary(options.date_to, "end")
+        if start and end and start > end:
+            raise ExportError("The start date is after the end date.")
+        values = [
+            entry
+            for entry in values
+            if (parsed := parse_date(entry.date)) is not None
+            and (start is None or parsed >= start)
+            and (end is None or parsed <= end)
+        ]
+
+    if not options.include_empty:
+        values = [entry for entry in values if not entry.is_empty()]
+
+    if options.sort not in EXPORT_SORTS:
+        raise ExportError(f"Unknown export sort: {options.sort!r}")
+    return _sorted(values, options.sort)
+
+
+def _range_boundary(value: str, which: str) -> datetime | None:
+    if not value:
+        return None
+    parsed = parse_date(value)
+    if parsed is None:
+        raise ExportError(f"The {which} date is not a valid YYYY-MM-DD date.")
+    return parsed
+
+
+def _sorted(entries: list[DiaryEntry], order: str) -> list[DiaryEntry]:
+    if order == EXPORT_SORT_DATE_DESC:
+        return sorted(entries, key=lambda e: (e.date, e.created_at), reverse=True)
+    if order == EXPORT_SORT_TITLE_ASC:
+        return sorted(entries, key=lambda e: (e.display_title.casefold(), e.date))
+    if order == EXPORT_SORT_TITLE_DESC:
+        return sorted(
+            entries,
+            key=lambda e: (e.display_title.casefold(), e.date),
+            reverse=True,
+        )
+    if order == EXPORT_SORT_WORDS_ASC:
+        return sorted(entries, key=lambda e: (e.word_count, e.date))
+    if order == EXPORT_SORT_WORDS_DESC:
+        return sorted(entries, key=lambda e: (-e.word_count, e.date))
+    # Date ascending is the default: a diary reads forwards.
+    return sorted(entries, key=lambda e: (e.date, e.created_at))
+
+
+# ------------------------------------------------------------------ entry
+
+
+def export_diary(
+    path: Path | str,
+    entries,
+    options: ExportOptions | None = None,
+) -> ExportResult:
+    """Write ``entries`` to ``path`` in the format ``options`` asks for."""
+    options = options or ExportOptions()
+    if options.fmt not in FORMATS:
+        raise ExportError(f"Unknown export format: {options.fmt!r}")
+
+    selected = select_entries(entries, options)
+    if not selected:
+        raise ExportError("There is nothing to export.")
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    writer = {
+        FORMAT_DOCX: write_docx,
+        FORMAT_PDF: write_pdf,
+        FORMAT_CSV: write_csv,
+    }[options.fmt]
+
+    try:
+        writer(target, selected, options)
+    except ExportError:
+        raise
+    except OSError as exc:
+        raise ExportError(f"The file could not be written: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - report the real reason to the user
+        raise ExportError(f"{type(exc).__name__}: {exc}") from exc
+
+    return ExportResult(
+        path=target,
+        fmt=options.fmt,
+        entries=len(selected),
+        words=sum(entry.word_count for entry in selected),
+    )
+
+
+def _document_title(options: ExportOptions) -> str:
+    return (options.document_title or "").strip() or APP_NAME
+
+
+def _summary_text(entries: list[DiaryEntry], options: ExportOptions) -> str:
+    words = sum(entry.word_count for entry in entries)
+    return (
+        f"Exported {now_iso()[:10]} - {len(entries):,} "
+        f"{'entry' if len(entries) == 1 else 'entries'} - {words:,} words"
+    )
+
+
+def _metadata_text(entry: DiaryEntry) -> str:
+    created = entry.created_at[:19].replace("T", " ")
+    updated = entry.updated_at[:19].replace("T", " ")
+    return f"Created {created}    Updated {updated}"
+
+
+def _font_stack(options: ExportOptions) -> list[str]:
+    families = [family for family in options.font_families if family]
+    return families or list(DEFAULT_FONT_FAMILIES)
+
+
+def _font_size(options: ExportOptions) -> int:
+    return min(max(int(options.font_size), MIN_FONT_SIZE), MAX_FONT_SIZE)
+
+
+# -------------------------------------------------------------------- csv
+
+
+def write_csv(
+    path: Path, entries: list[DiaryEntry], options: ExportOptions
+) -> Path:
+    """One row per entry, RFC 4180 quoting, UTF-8 with a BOM for Excel."""
+    delimiter = options.delimiter
+    if delimiter not in CSV_DELIMITERS:
+        raise ExportError(f"Unknown CSV delimiter: {delimiter!r}")
+
+    columns = tuple(column for column in CSV_COLUMNS if column in set(options.columns))
+    if not columns:
+        raise ExportError("Choose at least one column to export.")
+
+    with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle, delimiter=delimiter)
+        if options.header:
+            writer.writerow([CSV_LABELS[column] for column in columns])
+        for entry in entries:
+            writer.writerow([_csv_value(entry, column) for column in columns])
+    return path
+
+
+def _csv_value(entry: DiaryEntry, column: str) -> str | int:
+    if column == CSV_DATE:
+        return entry.date
+    if column == CSV_TITLE:
+        return entry.title
+    if column == CSV_BODY:
+        return entry.body
+    if column == CSV_WORDS:
+        return entry.word_count
+    if column == CSV_CREATED:
+        return entry.created_at
+    return entry.updated_at
+
+
+# ------------------------------------------------------------------- word
+
+
+def write_docx(
+    path: Path, entries: list[DiaryEntry], options: ExportOptions
+) -> Path:
+    """Write a Word document that MyDiary's own importer can read back."""
+    document = Document()
+    family = _font_stack(options)[0]
+    size = _font_size(options)
+
+    _style_docx(document, "Normal", family, size)
+    _style_docx(document, "Title", family, round(size * 1.8), bold=True)
+    _style_docx(document, "Heading 2", family, round(size * 1.3), bold=True)
+
+    section = document.sections[0]
+    _set_docx_page(section, options)
+
+    title = _document_title(options)
+    if title:
+        document.add_heading(title, level=0)
+    if options.include_summary:
+        _add_docx_note(document, _summary_text(entries, options), options)
+
+    for index, entry in enumerate(entries):
+        heading = document.add_heading(_entry_heading(entry), level=2)
+        if options.page_break and index > 0:
+            # A page-break-before on the heading itself avoids the empty
+            # paragraph that add_page_break() would leave behind.
+            heading.paragraph_format.page_break_before = True
+
+        if options.show_word_count:
+            _add_docx_note(
+                document,
+                f"{entry.word_count:,} {'word' if entry.word_count == 1 else 'words'}",
+                options,
+            )
+        if options.show_metadata:
+            _add_docx_note(document, _metadata_text(entry), options)
+
+        body = entry.body.rstrip("\n")
+        for line in body.split("\n") if body else ():
+            paragraph = document.add_paragraph(line)
+            paragraph.paragraph_format.space_after = Pt(0)
+
+    document.save(str(path))
+    return path
+
+
+def _style_docx(document, name: str, family: str, size: int, bold: bool | None = None) -> None:
+    try:
+        style = document.styles[name]
+    except KeyError:
+        return
+    style.font.name = family
+    style.font.size = Pt(size)
+    if bold is not None:
+        style.font.bold = bold
+    properties = style.element.get_or_add_rPr()
+    fonts = properties.get_or_add_rFonts()
+    # Word picks a different typeface for each script unless all four are set;
+    # a Chinese title in an Arial-only document is exactly what that looks like.
+    for attribute in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        fonts.set(qn(attribute), family)
+
+
+def _set_docx_page(section, options: ExportOptions) -> None:
+    if options.page_size == PAGE_LETTER:
+        section.page_width = Inches(8.5)
+        section.page_height = Inches(11)
+    else:
+        section.page_width = Mm(210)
+        section.page_height = Mm(297)
+
+    margin = min(max(float(options.margin_mm), 0.0), MAX_MARGIN_MM)
+    section.top_margin = Mm(margin)
+    section.bottom_margin = Mm(margin)
+    section.left_margin = Mm(margin)
+    section.right_margin = Mm(margin)
+
+
+def _add_docx_note(document, text: str, options: ExportOptions) -> None:
+    paragraph = document.add_paragraph()
+    run = paragraph.add_run(text)
+    run.italic = True
+    run.font.size = Pt(max(MIN_FONT_SIZE, _font_size(options) - 1))
+    run.font.color.rgb = DOCX_NOTE_COLOR
+
+
+def _entry_heading(entry: DiaryEntry) -> str:
+    """The heading text the importer recognises: date, then optional title."""
+    title = entry.title.strip()
+    return f"{entry.date} {title}" if title else entry.date
+
+
+# -------------------------------------------------------------------- pdf
+
+
+def write_pdf(
+    path: Path, entries: list[DiaryEntry], options: ExportOptions
+) -> Path:
+    """Render the diary with Qt's PDF writer; no external PDF library needed."""
+    writer = QPdfWriter(str(path))
+    writer.setResolution(300)
+    writer.setCreator(APP_NAME)
+    writer.setTitle(_document_title(options))
+    writer.setPageSize(
+        QPageSize(QPageSize.Letter if options.page_size == PAGE_LETTER else QPageSize.A4)
+    )
+
+    margin = min(max(float(options.margin_mm), 0.0), MAX_MARGIN_MM)
+    writer.setPageMargins(
+        QMarginsF(margin, margin, margin, margin), QPageLayout.Unit.Millimeter
+    )
+
+    size = _font_size(options)
+    font = QFont()
+    font.setFamilies(_font_stack(options))
+    font.setPointSize(size)
+
+    document = QTextDocument()
+    document.setDefaultFont(font)
+    document.setDefaultStyleSheet(
+        f"h1 {{ font-size: {round(size * 1.8)}pt; }}"
+        f"h2 {{ font-size: {round(size * 1.3)}pt; }}"
+    )
+    document.setHtml(_pdf_html(entries, options))
+
+    if options.page_break:
+        _apply_pdf_page_breaks(document)
+    document.print_(writer)
+    return path
+
+
+def _pdf_html(entries: list[DiaryEntry], options: ExportOptions) -> str:
+    parts = [f"<h1>{html.escape(_document_title(options))}</h1>"]
+    if options.include_summary:
+        parts.append(f"<p><i>{html.escape(_summary_text(entries, options))}</i></p>")
+
+    for entry in entries:
+        parts.append(f"<h2>{html.escape(_entry_heading(entry))}</h2>")
+        if options.show_word_count:
+            label = "word" if entry.word_count == 1 else "words"
+            parts.append(
+                f"<p><i>{entry.word_count:,} {label}</i></p>"
+            )
+        if options.show_metadata:
+            parts.append(f"<p><i>{html.escape(_metadata_text(entry))}</i></p>")
+
+        body = entry.body.rstrip("\n")
+        for line in body.split("\n") if body else ():
+            parts.append(
+                f"<p>{html.escape(line)}</p>" if line else "<p>&nbsp;</p>"
+            )
+    return "\n".join(parts)
+
+
+def _apply_pdf_page_breaks(document: QTextDocument) -> None:
+    """Start every entry after the first on a fresh page.
+
+    Qt's HTML importer maps ``<h2>`` to a heading block rather than giving us a
+    block format to tweak, so the heading blocks are found afterwards and given
+    a page-break policy. Doing it on the block is more reliable than a CSS
+    ``page-break-before`` in an inline style.
+    """
+    block = document.begin()
+    seen_heading = False
+    while block.isValid():
+        if block.blockFormat().headingLevel() >= 2:
+            if seen_heading:
+                fmt = QTextBlockFormat(block.blockFormat())
+                fmt.setPageBreakPolicy(
+                    QTextFormat.PageBreakFlag.PageBreak_AlwaysBefore
+                )
+                QTextCursor(block).setBlockFormat(fmt)
+            else:
+                seen_heading = True
+        block = block.next()
+
+
+__all__ = [
+    "CSV_BODY",
+    "CSV_COLUMNS",
+    "CSV_COMMA",
+    "CSV_CREATED",
+    "CSV_DATE",
+    "CSV_DELIMITERS",
+    "CSV_LABELS",
+    "CSV_SEMICOLON",
+    "CSV_TAB",
+    "CSV_TITLE",
+    "CSV_UPDATED",
+    "CSV_WORDS",
+    "DEFAULT_CSV_COLUMNS",
+    "DEFAULT_FONT_FAMILIES",
+    "DEFAULT_FONT_SIZE",
+    "DEFAULT_MARGIN_MM",
+    "EXPORT_SORT_DATE_ASC",
+    "EXPORT_SORT_DATE_DESC",
+    "EXPORT_SORT_TITLE_ASC",
+    "EXPORT_SORT_TITLE_DESC",
+    "EXPORT_SORT_WORDS_ASC",
+    "EXPORT_SORT_WORDS_DESC",
+    "EXPORT_SORTS",
+    "ExportError",
+    "ExportOptions",
+    "ExportResult",
+    "FORMATS",
+    "FORMAT_CSV",
+    "FORMAT_DOCX",
+    "FORMAT_EXTENSIONS",
+    "FORMAT_LABELS",
+    "FORMAT_PDF",
+    "MAX_FONT_SIZE",
+    "MAX_MARGIN_MM",
+    "MIN_FONT_SIZE",
+    "PAGE_A4",
+    "PAGE_LETTER",
+    "PAGE_SIZES",
+    "EXPORT_SCOPES",
+    "SCOPE_ALL",
+    "SCOPE_FILTERED",
+    "SCOPE_RANGE",
+    "export_diary",
+    "select_entries",
+    "write_csv",
+    "write_docx",
+    "write_pdf",
 ]
 
 

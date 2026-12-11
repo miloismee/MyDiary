@@ -9,7 +9,6 @@ from __future__ import annotations
 import main
 
 import os
-import pyqtgraph
 import random
 
 from PySide6.QtCore import QDate, QEvent, QLocale, QSettings, QThread, QTimer, Qt, Signal
@@ -2567,6 +2566,709 @@ __all__ = ["ImportWindow", "ReadThread", "IMPORT_WINDOW_TITLE", "FILE_FILTER"]
 
 
 # --------------------------------------------------------------------------
+# export_dialog.py
+# --------------------------------------------------------------------------
+
+"""Choose what to export, in which format, and where it should go.
+
+The dialog is a thin shell over :mod:`main`'s exporter: every control maps to a
+field on :class:`main.ExportOptions`, and the live summary calls the same
+:func:`main.select_entries` the writer will use, so the count shown is the count
+that lands in the file. Nothing is written until Export is pressed, and a large
+PDF runs on a worker thread rather than freezing the window.
+"""
+
+
+EXPORT_WINDOW_TITLE = "Export Diary"
+EXPORT_MIN_WIDTH = 680
+
+SCOPE_LABELS = {
+    main.SCOPE_ALL: "All entries",
+    main.SCOPE_FILTERED: "Current search results",
+    main.SCOPE_RANGE: "Date range",
+}
+SCOPE_CHOICES = (main.SCOPE_ALL, main.SCOPE_FILTERED, main.SCOPE_RANGE)
+
+EXPORT_SORT_LABELS = {
+    main.EXPORT_SORT_DATE_ASC: "Date (oldest first)",
+    main.EXPORT_SORT_DATE_DESC: "Date (newest first)",
+    main.EXPORT_SORT_TITLE_ASC: "Title (A-Z)",
+    main.EXPORT_SORT_TITLE_DESC: "Title (Z-A)",
+    main.EXPORT_SORT_WORDS_ASC: "Word count (fewest first)",
+    main.EXPORT_SORT_WORDS_DESC: "Word count (most first)",
+}
+EXPORT_SORT_CHOICES = (
+    main.EXPORT_SORT_DATE_ASC,
+    main.EXPORT_SORT_DATE_DESC,
+    main.EXPORT_SORT_TITLE_ASC,
+    main.EXPORT_SORT_TITLE_DESC,
+    main.EXPORT_SORT_WORDS_ASC,
+    main.EXPORT_SORT_WORDS_DESC,
+)
+
+PAGE_LABELS = {main.PAGE_A4: "A4", main.PAGE_LETTER: "Letter"}
+PAGE_CHOICES = (main.PAGE_A4, main.PAGE_LETTER)
+
+DELIMITER_LABELS = {
+    main.CSV_COMMA: "Comma",
+    main.CSV_SEMICOLON: "Semicolon",
+    main.CSV_TAB: "Tab",
+}
+
+SAVE_FILTERS = {
+    main.FORMAT_DOCX: "Word documents (*.docx);;All files (*)",
+    main.FORMAT_PDF: "PDF documents (*.pdf);;All files (*)",
+    main.FORMAT_CSV: "CSV files (*.csv);;All files (*)",
+}
+
+ENCRYPTED_WARNING = (
+    "Exported files are not encrypted. Anyone who can open the file can read "
+    "the diary, even when the diary itself is password protected."
+)
+
+
+def _setting_bool(value, fallback: bool) -> bool:
+    if value is None:
+        return fallback
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _setting_int(value, fallback: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _setting_float(value, fallback: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+class ExportThread(QThread):
+    """Write the file off the UI thread."""
+
+    exported = Signal(object)  # main.ExportResult
+    failed = Signal(str)
+
+    def __init__(self, path: Path, entries, options, parent=None) -> None:
+        super().__init__(parent)
+        self.path = path
+        self.entries = entries
+        self.options = options
+
+    def run(self) -> None:  # noqa: D102 - QThread entry point
+        try:
+            self.exported.emit(
+                main.export_diary(self.path, self.entries, self.options)
+            )
+        except main.ExportError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001 - always report to the UI
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class ExportDialog(ScrollableDialog):
+    """Choose entries, format and options, then write the file."""
+
+    def __init__(
+        self,
+        parent,
+        entries,
+        visible_ids=None,
+        encrypted: bool = False,
+        settings=None,
+    ) -> None:
+        super().__init__(parent)
+        self.entries = entries
+        self.visible_ids = set(visible_ids or ())
+        self.encrypted = encrypted
+        self.settings = settings
+        self.result: main.ExportResult | None = None
+        self._thread: ExportThread | None = None
+        self._auto_path = True
+        self._summary_ok = False
+
+        dates = sorted(
+            entry.date
+            for entry in (
+                entries.values() if isinstance(entries, dict) else entries
+            )
+            if main.parse_date(entry.date)
+        )
+        self._first_date = dates[0] if dates else today_str()
+        self._last_date = dates[-1] if dates else today_str()
+
+        self.setWindowTitle(EXPORT_WINDOW_TITLE)
+        self.setMinimumWidth(EXPORT_MIN_WIDTH)
+
+        self._build_ui()
+        apply_role_fonts(self)
+        self._load_preferences()
+        self._on_format_changed()
+        self._on_scope_changed()
+        self._update_summary()
+        self.finish_body()
+
+    # -------------------------------------------------------------------- ui
+
+    def _build_ui(self) -> None:
+        root = self.body_layout()
+        root.setSpacing(10)
+
+        title = QLabel(EXPORT_WINDOW_TITLE)
+        title.setProperty("role", "title")
+        root.addWidget(title)
+
+        intro = QLabel(
+            "Write the diary to a Word, PDF or CSV file. The export is a "
+            "snapshot of the entries as they are now; the database is not "
+            "changed."
+        )
+        intro.setWordWrap(True)
+        intro.setProperty("role", "hint")
+        root.addWidget(intro)
+
+        if self.encrypted:
+            warning = QLabel(ENCRYPTED_WARNING)
+            warning.setWordWrap(True)
+            warning.setProperty("role", "error")
+            root.addWidget(warning)
+
+        root.addWidget(self._build_format_group())
+        root.addWidget(self._build_entries_group())
+
+        self._document_group = self._build_document_group()
+        self._page_group = self._build_page_group()
+        self._csv_group = self._build_csv_group()
+        root.addWidget(self._document_group)
+        root.addWidget(self._page_group)
+        root.addWidget(self._csv_group)
+        root.addWidget(self._build_output_group())
+
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setProperty("role", "hint")
+        root.addWidget(self.summary_label)
+        root.addStretch(1)
+
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(16, 0, 16, 12)
+        buttons.setSpacing(6)
+        buttons.addStretch(1)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.clicked.connect(self.reject)
+        buttons.addWidget(self.close_btn)
+        self.export_btn = QPushButton("Export")
+        self.export_btn.setDefault(True)
+        self.export_btn.clicked.connect(self.start_export)
+        buttons.addWidget(self.export_btn)
+        self.pin_footer(buttons)
+
+    def _build_format_group(self) -> QGroupBox:
+        box = QGroupBox("Format")
+        form = QFormLayout(box)
+        form.setSpacing(8)
+        self.format_combo = QComboBox()
+        for fmt in main.FORMATS:
+            self.format_combo.addItem(main.FORMAT_LABELS[fmt], fmt)
+        self.format_combo.currentIndexChanged.connect(self._on_format_changed)
+        form.addRow("File type", self.format_combo)
+        return box
+
+    def _build_entries_group(self) -> QGroupBox:
+        box = QGroupBox("Entries")
+        form = QFormLayout(box)
+        form.setSpacing(8)
+
+        self.scope_combo = QComboBox()
+        for scope in SCOPE_CHOICES:
+            self.scope_combo.addItem(SCOPE_LABELS[scope], scope)
+        self.scope_combo.currentIndexChanged.connect(self._on_scope_changed)
+        form.addRow("Include", self.scope_combo)
+
+        self.range_widget = QWidget()
+        range_row = QHBoxLayout(self.range_widget)
+        range_row.setContentsMargins(0, 0, 0, 0)
+        range_row.setSpacing(6)
+        self.from_edit = QDateEdit()
+        self.to_edit = QDateEdit()
+        for edit in (self.from_edit, self.to_edit):
+            edit.setDisplayFormat(QT_DATE_FORMAT)
+            edit.setCalendarPopup(True)
+            edit.dateChanged.connect(self._update_summary)
+        self.from_edit.setDate(str_to_qdate(self._first_date))
+        self.to_edit.setDate(str_to_qdate(self._last_date))
+        range_row.addWidget(self.from_edit)
+        range_row.addWidget(QLabel("to"))
+        range_row.addWidget(self.to_edit)
+        range_row.addStretch(1)
+        form.addRow("Date range", self.range_widget)
+
+        self.sort_combo = QComboBox()
+        for order in EXPORT_SORT_CHOICES:
+            self.sort_combo.addItem(EXPORT_SORT_LABELS[order], order)
+        self.sort_combo.currentIndexChanged.connect(self._update_summary)
+        form.addRow("Order", self.sort_combo)
+
+        self.include_empty_check = QCheckBox("Include entries with no title or text")
+        self.include_empty_check.toggled.connect(self._update_summary)
+        form.addRow("", self.include_empty_check)
+
+        return box
+
+    def _build_document_group(self) -> QGroupBox:
+        box = QGroupBox("Document")
+        form = QFormLayout(box)
+        form.setSpacing(8)
+
+        self.title_edit = QLineEdit(main.APP_NAME)
+        form.addRow("Title", self.title_edit)
+
+        self.font_combo = QComboBox()
+        seen = set()
+        for name in resolve_font_stack():
+            if name and name not in seen:
+                self.font_combo.addItem(name, name)
+                seen.add(name)
+        for name in sorted(QFontDatabase.families()):
+            if name and name not in seen:
+                self.font_combo.addItem(name, name)
+                seen.add(name)
+
+        self.size_spin = QSpinBox()
+        self.size_spin.setRange(main.MIN_FONT_SIZE, main.MAX_FONT_SIZE)
+        self.size_spin.setSuffix(" pt")
+        self.size_spin.setValue(main.DEFAULT_FONT_SIZE)
+        self.size_spin.valueChanged.connect(self._update_summary)
+
+        self.summary_check = QCheckBox("Include a summary under the title")
+        self.summary_check.setChecked(True)
+        self.word_count_check = QCheckBox("Show the word count under each heading")
+        self.metadata_check = QCheckBox("Show the created and updated times")
+        for check in (
+            self.summary_check,
+            self.word_count_check,
+            self.metadata_check,
+        ):
+            check.toggled.connect(self._update_summary)
+
+        form.addRow("Font", self.font_combo)
+        form.addRow("Size", self.size_spin)
+        form.addRow("", self.summary_check)
+        form.addRow("", self.word_count_check)
+        form.addRow("", self.metadata_check)
+        return box
+
+    def _build_page_group(self) -> QGroupBox:
+        box = QGroupBox("Page")
+        form = QFormLayout(box)
+        form.setSpacing(8)
+
+        self.page_combo = QComboBox()
+        for size in PAGE_CHOICES:
+            self.page_combo.addItem(PAGE_LABELS[size], size)
+        self.page_combo.currentIndexChanged.connect(self._update_summary)
+
+        self.margin_spin = QDoubleSpinBox()
+        self.margin_spin.setRange(0.0, main.MAX_MARGIN_MM)
+        self.margin_spin.setDecimals(0)
+        self.margin_spin.setSuffix(" mm")
+        self.margin_spin.setValue(main.DEFAULT_MARGIN_MM)
+        self.margin_spin.valueChanged.connect(self._update_summary)
+
+        self.page_break_check = QCheckBox("Start each entry on a new page")
+        self.page_break_check.toggled.connect(self._update_summary)
+
+        form.addRow("Page size", self.page_combo)
+        form.addRow("Margin", self.margin_spin)
+        form.addRow("", self.page_break_check)
+        return box
+
+    def _build_csv_group(self) -> QGroupBox:
+        box = QGroupBox("CSV columns")
+        layout = QVBoxLayout(box)
+        layout.setSpacing(8)
+
+        grid = QGridLayout()
+        grid.setSpacing(5)
+        self._column_boxes: dict[str, QCheckBox] = {}
+        for index, column in enumerate(main.CSV_COLUMNS):
+            check = QCheckBox(main.CSV_LABELS[column])
+            check.setChecked(column in main.DEFAULT_CSV_COLUMNS)
+            check.toggled.connect(self._update_summary)
+            grid.addWidget(check, index // 3, index % 3)
+            self._column_boxes[column] = check
+        layout.addLayout(grid)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.delimiter_combo = QComboBox()
+        for delimiter in main.CSV_DELIMITERS:
+            self.delimiter_combo.addItem(DELIMITER_LABELS[delimiter], delimiter)
+        self.delimiter_combo.currentIndexChanged.connect(self._update_summary)
+        self.header_check = QCheckBox("Include a header row")
+        self.header_check.setChecked(True)
+        self.header_check.toggled.connect(self._update_summary)
+        form.addRow("Separator", self.delimiter_combo)
+        form.addRow("", self.header_check)
+        layout.addLayout(form)
+        return box
+
+    def _build_output_group(self) -> QGroupBox:
+        box = QGroupBox("Output")
+        layout = QVBoxLayout(box)
+        layout.setSpacing(7)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.path_edit = QLineEdit()
+        self.path_edit.textEdited.connect(self._on_path_edited)
+        self.browse_btn = QPushButton("Choose...")
+        self.browse_btn.clicked.connect(self.choose_path)
+        row.addWidget(self.path_edit, 1)
+        row.addWidget(self.browse_btn)
+        layout.addLayout(row)
+
+        hint = QLabel("The folder and file name the export will be written to.")
+        hint.setProperty("role", "hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        return box
+
+    # --------------------------------------------------------------- actions
+
+    def _on_path_edited(self, _text: str) -> None:
+        self._auto_path = False
+        self._update_buttons()
+
+    def _on_format_changed(self) -> None:
+        if not hasattr(self, "summary_label"):
+            return
+        fmt = self.format_combo.currentData()
+        if self._auto_path or not self.path_edit.text().strip():
+            self.path_edit.setText(str(self._default_path(fmt)))
+        else:
+            current = Path(self.path_edit.text())
+            if current.suffix.lower() in main.FORMAT_EXTENSIONS.values():
+                self.path_edit.setText(
+                    str(current.with_suffix(main.FORMAT_EXTENSIONS[fmt]))
+                )
+        self._page_group.setVisible(fmt in (main.FORMAT_DOCX, main.FORMAT_PDF))
+        self._csv_group.setVisible(fmt == main.FORMAT_CSV)
+        self._update_summary()
+
+    def _on_scope_changed(self) -> None:
+        if not hasattr(self, "summary_label"):
+            return
+        self.range_widget.setVisible(
+            self.scope_combo.currentData() == main.SCOPE_RANGE
+        )
+        self._update_summary()
+
+    def _default_path(self, fmt: str) -> Path:
+        directory = Path.home()
+        if self.settings is not None:
+            saved = str(self.settings.value("export/last_dir", "") or "")
+            if saved and Path(saved).is_dir():
+                directory = Path(saved)
+        return directory / f"MyDiary-{today_str()}{main.FORMAT_EXTENSIONS[fmt]}"
+
+    def _options(self) -> main.ExportOptions:
+        scope = self.scope_combo.currentData()
+        is_range = scope == main.SCOPE_RANGE
+        family = self.font_combo.currentData() or resolve_font_stack()[0]
+        fallbacks = [family] + [
+            name for name in resolve_font_stack() if name != family
+        ]
+        columns = tuple(
+            column
+            for column in main.CSV_COLUMNS
+            if self._column_boxes[column].isChecked()
+        )
+        return main.ExportOptions(
+            fmt=self.format_combo.currentData(),
+            scope=scope,
+            entry_ids=self.visible_ids,
+            date_from=qdate_to_str(self.from_edit.date()) if is_range else "",
+            date_to=qdate_to_str(self.to_edit.date()) if is_range else "",
+            sort=self.sort_combo.currentData(),
+            include_empty=self.include_empty_check.isChecked(),
+            document_title=self.title_edit.text().strip() or main.APP_NAME,
+            include_summary=self.summary_check.isChecked(),
+            font_families=tuple(fallbacks),
+            font_size=int(self.size_spin.value()),
+            page_size=self.page_combo.currentData(),
+            margin_mm=float(self.margin_spin.value()),
+            page_break=self.page_break_check.isChecked(),
+            show_word_count=self.word_count_check.isChecked(),
+            show_metadata=self.metadata_check.isChecked(),
+            delimiter=self.delimiter_combo.currentData(),
+            header=self.header_check.isChecked(),
+            columns=columns,
+        )
+
+    def _update_summary(self) -> None:
+        if not hasattr(self, "summary_label"):
+            return
+        try:
+            selected = main.select_entries(self.entries, self._options())
+        except main.ExportError as exc:
+            self._summary_ok = False
+            self.summary_label.setText(str(exc))
+            self._update_buttons()
+            return
+
+        words = sum(entry.word_count for entry in selected)
+        count = format_number(len(selected))
+        noun = "entry" if len(selected) == 1 else "entries"
+        self.summary_label.setText(
+            f"{count} {noun} - {format_number(words)} words will be exported"
+            if selected
+            else "There are no entries to export."
+        )
+        self._summary_ok = bool(selected)
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        if not hasattr(self, "export_btn"):
+            return
+        busy = self._thread is not None
+        columns_ok = (
+            self.format_combo.currentData() != main.FORMAT_CSV
+            or any(box.isChecked() for box in self._column_boxes.values())
+        )
+        self.export_btn.setEnabled(self._summary_ok and columns_ok and not busy)
+        self.export_btn.setText("Exporting..." if busy else "Export")
+        self.close_btn.setEnabled(not busy)
+        self.browse_btn.setEnabled(not busy)
+
+    def choose_path(self) -> None:
+        fmt = self.format_combo.currentData()
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Diary",
+            self.path_edit.text() or str(self._default_path(fmt)),
+            SAVE_FILTERS[fmt],
+        )
+        if path:
+            self._auto_path = False
+            self.path_edit.setText(path)
+            self._update_buttons()
+
+    def _target_path(self) -> Path | None:
+        raw = self.path_edit.text().strip()
+        if not raw:
+            QMessageBox.information(
+                self, EXPORT_WINDOW_TITLE, "Choose where to save the export."
+            )
+            return None
+        path = Path(raw)
+        if path.suffix.lower() not in main.FORMAT_EXTENSIONS.values():
+            path = path.with_suffix(
+                main.FORMAT_EXTENSIONS[self.format_combo.currentData()]
+            )
+        self.path_edit.setText(str(path))
+        return path
+
+    def start_export(self) -> None:
+        if self._thread is not None:
+            return
+        path = self._target_path()
+        if path is None:
+            return
+        if path.exists():
+            answer = QMessageBox.question(
+                self,
+                "Replace File?",
+                f"{path.name} already exists.\nReplace it?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+
+        options = self._options()
+        try:
+            selected = main.select_entries(self.entries, options)
+        except main.ExportError as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+            return
+        if not selected:
+            QMessageBox.information(
+                self, EXPORT_WINDOW_TITLE, "There are no entries to export."
+            )
+            return
+
+        self._save_preferences(options, path)
+        self._thread = ExportThread(path, self.entries, options, self)
+        self._thread.exported.connect(self._on_exported)
+        self._thread.failed.connect(self._on_failed)
+        self._thread.finished.connect(self._on_thread_done)
+        self._update_buttons()
+        self._thread.start()
+
+    def _on_exported(self, result) -> None:
+        self.result = result
+        self.summary_label.setText(
+            f"Exported {format_number(result.entries)} entries to {result.path}"
+        )
+        QMessageBox.information(
+            self,
+            "Export Complete",
+            f"Exported {format_number(result.entries)} entries to:\n"
+            f"{result.path}",
+        )
+        self.accept()
+
+    def _on_failed(self, message: str) -> None:
+        self.summary_label.setText("The export did not finish.")
+        QMessageBox.warning(self, "Export Failed", message)
+
+    def _on_thread_done(self) -> None:
+        if self._thread is not None:
+            self._thread.deleteLater()
+            self._thread = None
+        self._update_summary()
+        self._update_buttons()
+
+    # ------------------------------------------------------------ preferences
+
+    def _load_preferences(self) -> None:
+        if self.settings is None:
+            return
+
+        fmt = str(self.settings.value("export/format", main.FORMAT_DOCX) or "")
+        index = self.format_combo.findData(fmt)
+        if index >= 0:
+            self.format_combo.setCurrentIndex(index)
+
+        family = str(self.settings.value("export/font", "") or "")
+        index = self.font_combo.findData(family)
+        if index >= 0:
+            self.font_combo.setCurrentIndex(index)
+
+        self.size_spin.setValue(
+            min(
+                max(
+                    _setting_int(
+                        self.settings.value(
+                            "export/font_size", main.DEFAULT_FONT_SIZE
+                        ),
+                        main.DEFAULT_FONT_SIZE,
+                    ),
+                    main.MIN_FONT_SIZE,
+                ),
+                main.MAX_FONT_SIZE,
+            )
+        )
+
+        page = str(self.settings.value("export/page_size", main.PAGE_A4) or "")
+        index = self.page_combo.findData(page)
+        if index >= 0:
+            self.page_combo.setCurrentIndex(index)
+
+        self.margin_spin.setValue(
+            min(
+                max(
+                    _setting_float(
+                        self.settings.value(
+                            "export/margin_mm", main.DEFAULT_MARGIN_MM
+                        ),
+                        main.DEFAULT_MARGIN_MM,
+                    ),
+                    0.0,
+                ),
+                main.MAX_MARGIN_MM,
+            )
+        )
+        self.page_break_check.setChecked(
+            _setting_bool(self.settings.value("export/page_break"), False)
+        )
+        self.word_count_check.setChecked(
+            _setting_bool(self.settings.value("export/word_count"), False)
+        )
+        self.metadata_check.setChecked(
+            _setting_bool(self.settings.value("export/metadata"), False)
+        )
+        self.summary_check.setChecked(
+            _setting_bool(self.settings.value("export/summary"), True)
+        )
+        self.include_empty_check.setChecked(
+            _setting_bool(self.settings.value("export/include_empty"), False)
+        )
+        self.header_check.setChecked(
+            _setting_bool(self.settings.value("export/header"), True)
+        )
+
+        delimiter = str(
+            self.settings.value("export/delimiter", main.CSV_COMMA) or ""
+        )
+        index = self.delimiter_combo.findData(delimiter)
+        if index >= 0:
+            self.delimiter_combo.setCurrentIndex(index)
+
+        saved_columns = str(
+            self.settings.value(
+                "export/columns", ",".join(main.DEFAULT_CSV_COLUMNS)
+            )
+            or ""
+        )
+        wanted = {column for column in saved_columns.split(",") if column}
+        for column, check in self._column_boxes.items():
+            check.setChecked(column in wanted)
+
+        sort = str(
+            self.settings.value("export/sort", main.EXPORT_SORT_DATE_ASC) or ""
+        )
+        index = self.sort_combo.findData(sort)
+        if index >= 0:
+            self.sort_combo.setCurrentIndex(index)
+
+    def _save_preferences(
+        self, options: main.ExportOptions, path: Path
+    ) -> None:
+        if self.settings is None:
+            return
+        self.settings.setValue("export/format", options.fmt)
+        self.settings.setValue("export/last_dir", str(path.parent))
+        self.settings.setValue("export/font", options.font_families[0])
+        self.settings.setValue("export/font_size", options.font_size)
+        self.settings.setValue("export/page_size", options.page_size)
+        self.settings.setValue("export/margin_mm", options.margin_mm)
+        self.settings.setValue("export/page_break", options.page_break)
+        self.settings.setValue("export/word_count", options.show_word_count)
+        self.settings.setValue("export/metadata", options.show_metadata)
+        self.settings.setValue("export/summary", options.include_summary)
+        self.settings.setValue("export/include_empty", options.include_empty)
+        self.settings.setValue("export/delimiter", options.delimiter)
+        self.settings.setValue("export/header", options.header)
+        self.settings.setValue("export/columns", ",".join(options.columns))
+        self.settings.setValue("export/sort", options.sort)
+        self.settings.sync()
+
+    # ------------------------------------------------------------ life cycle
+
+    def reject(self) -> None:
+        if self._thread is not None:
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._thread is not None:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
+__all__ = ["ExportDialog", "ExportThread", "EXPORT_WINDOW_TITLE"]
+
+
+# --------------------------------------------------------------------------
 # main_window.py
 # --------------------------------------------------------------------------
 
@@ -2644,6 +3346,25 @@ class MainWindow(QMainWindow):
         self._baseline: DiaryEntry | None = None
         self._refresh_queued = False
         self._applying_line_height = False
+
+        # Expensive UI work is delayed until typing pauses.  Rebuilding the
+        # sidebar, recounting a long entry and formatting every text block on
+        # each key press made the editor stutter noticeably.
+        self._list_refresh_timer = QTimer(self)
+        self._list_refresh_timer.setSingleShot(True)
+        self._list_refresh_timer.setInterval(250)
+        self._list_refresh_timer.timeout.connect(self._run_queued_refresh)
+
+        self._word_count_timer = QTimer(self)
+        self._word_count_timer.setSingleShot(True)
+        self._word_count_timer.setInterval(200)
+        self._word_count_timer.timeout.connect(self._update_word_count)
+
+        self._line_height_timer = QTimer(self)
+        self._line_height_timer.setSingleShot(True)
+        self._line_height_timer.setInterval(450)
+        self._line_height_timer.timeout.connect(self._apply_body_line_height)
+
         self._sync_thread: SyncThread | None = None
         self._analysis: AnalysisWindow | None = None
 
@@ -2656,7 +3377,8 @@ class MainWindow(QMainWindow):
         self._build_statusbar()
         self._build_shortcuts()
         self._restore_state()
-        apply_role_fonts(self)
+        # apply_text_styles() already calls apply_role_fonts(); avoid a full
+        # duplicate traversal of every child widget during startup.
         self.apply_text_styles()
 
         self.search_edit.setText("")
@@ -2677,6 +3399,13 @@ class MainWindow(QMainWindow):
         self.action_analysis = QAction("Statistics", self)
         self.action_analysis.triggered.connect(self.open_analysis)
         bar.addAction(self.action_analysis)
+
+        self.action_export = QAction("Export...", self)
+        self.action_export.setToolTip(
+            "Write the diary to a Word, PDF or CSV file"
+        )
+        self.action_export.triggered.connect(self.open_export_dialog)
+        bar.addAction(self.action_export)
 
         self.action_random = QAction("Random Entry", self)
         self.action_random.triggered.connect(self.random_entry)
@@ -2880,6 +3609,7 @@ class MainWindow(QMainWindow):
         add("Ctrl+U", lambda: self.start_transfer("upload"))
         add("Ctrl+Shift+D", lambda: self.start_transfer("download"))
         add("Ctrl+E", self.open_analysis)
+        add("Ctrl+Shift+E", self.open_export_dialog)
 
     def _restore_state(self) -> None:
         sort_mode = self.settings.value("sort", SORT_DATE_DESC)
@@ -2949,10 +3679,11 @@ class MainWindow(QMainWindow):
         for entry in self._visible_entries():
             item = QListWidgetItem(entry.list_text)
             item.setData(Qt.UserRole, entry.id)
+            # Keep startup cheap: calculating word_count scans every full
+            # diary body. The count is still shown for the open entry.
             preview = entry.body.strip().replace("\n", " ")[:60]
             item.setToolTip(
-                f"{entry.list_text}\nWords: {format_number(entry.word_count)}"
-                + (f"\n{preview}..." if preview else "")
+                entry.list_text + (f"\n{preview}..." if preview else "")
             )
             self.list_widget.addItem(item)
             if entry.id == previous:
@@ -3073,7 +3804,7 @@ class MainWindow(QMainWindow):
         if entry is None:
             return
         entry.date = qdate_to_str(self.date_edit.date())
-        self._mark_dirty()
+        self._mark_dirty(refresh_list=True)
 
     def _on_title_edited(self) -> None:
         if self._loading:
@@ -3082,22 +3813,25 @@ class MainWindow(QMainWindow):
         if entry is None:
             return
         entry.title = self.title_edit.text()
-        self._mark_dirty()
+        self._mark_dirty(refresh_list=True)
 
     def _on_body_changed(self) -> None:
-        # New text arrives with no line height of its own, so it is set again
-        # for the whole document on every change. Skipped while an IME is
-        # composing, because touching block formats mid-composition is the sort
-        # of thing that upsets the input context.
+        # Never walk and reformat the whole document synchronously while a key
+        # is being handled.  QTextEdit normally carries the current block format
+        # into newly typed paragraphs; the delayed pass also fixes pasted text
+        # after the writer has paused.
+        if self._applying_line_height:
+            return
         if not self._composing():
-            self._apply_body_line_height()
+            self._line_height_timer.start()
         if self._loading:
             return
         entry = self._current_entry()
         if entry is None:
             return
         entry.body = self.editor.toPlainText()
-        self._mark_dirty()
+        self._mark_dirty(refresh_list=False, update_footer=False)
+        self._word_count_timer.start()
 
     @staticmethod
     def _composing() -> bool:
@@ -3117,7 +3851,9 @@ class MainWindow(QMainWindow):
         finally:
             self._applying_line_height = False
 
-    def _mark_dirty(self) -> None:
+    def _mark_dirty(
+        self, refresh_list: bool = False, update_footer: bool = True
+    ) -> None:
         entry = self._current_entry()
         if entry is None:
             return
@@ -3128,13 +3864,13 @@ class MainWindow(QMainWindow):
         )
         self._dirty = changed
         self.save_button.setVisible(changed)
-        if changed:
-            # Repaint the visible row straight away, then rebuild the list once
-            # per event loop turn. Rebuilding on every keystroke made typing
-            # stutter in a diary with many entries.
+        if changed and refresh_list:
+            # Date/title can affect the visible row and sort order. Body edits
+            # cannot, so they deliberately avoid rebuilding the whole sidebar.
             self._update_current_row()
             self._queue_refresh()
-        self._update_footer()
+        if update_footer:
+            self._update_footer()
 
     def _update_current_row(self) -> None:
         entry = self._current_entry()
@@ -3145,10 +3881,9 @@ class MainWindow(QMainWindow):
             item.setText(entry.list_text)
 
     def _queue_refresh(self) -> None:
-        if self._refresh_queued:
-            return
         self._refresh_queued = True
-        QTimer.singleShot(0, self._run_queued_refresh)
+        # start() restarts a single-shot timer, providing a real debounce.
+        self._list_refresh_timer.start()
 
     def _run_queued_refresh(self) -> None:
         self._refresh_queued = False
@@ -3320,9 +4055,12 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ ui
 
-    def _update_footer(self) -> None:
+    def _update_word_count(self) -> None:
         words = count_words(self.editor.toPlainText())
         self.word_count_label.setText(f"Words: {format_number(words)}")
+
+    def _update_footer(self) -> None:
+        self._update_word_count()
         has_entry = self._current_entry() is not None
         self.save_btn.setEnabled(has_entry)
         self.delete_btn.setEnabled(has_entry)
@@ -3435,6 +4173,53 @@ class MainWindow(QMainWindow):
             self.save_current()
         self._analysis = AnalysisWindow(self, lambda: list(self._entries.values()))
         self._analysis.show()
+
+    # ---------------------------------------------------------------- export
+
+    def open_export_dialog(self) -> None:
+        """Export the diary, resolving any unsaved edit explicitly first.
+
+        Saving is offered rather than assumed: the export reads the entries as
+        they are in memory, and a writer who meant to leave a sentence unsaved
+        should not have it written to disk just because they wanted a PDF.
+        """
+        if self._dirty:
+            entry = self._current_entry()
+            box = QMessageBox(self)
+            box.setWindowTitle("Unsaved Changes")
+            box.setIcon(QMessageBox.Warning)
+            box.setText(f'"{entry.list_text}" has unsaved changes.')
+            box.setInformativeText(
+                "Save it before exporting? The export uses the entries as "
+                "they are now."
+            )
+            box.setStandardButtons(
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel
+            )
+            box.setDefaultButton(QMessageBox.Save)
+            choice = box.exec()
+            if choice == QMessageBox.Cancel:
+                return
+            if choice == QMessageBox.Save:
+                if not self.save_current() and self._dirty:
+                    return
+            elif choice == QMessageBox.Discard:
+                self._revert_unsaved()
+
+        visible_ids = {entry.id for entry in self._visible_entries()}
+        dialog = ExportDialog(
+            self,
+            self._entries,
+            visible_ids,
+            encrypted=self.storage.is_encrypted,
+            settings=self.settings,
+        )
+        dialog.exec()
+        if dialog.result is not None:
+            self._set_status(
+                f"Exported {format_number(dialog.result.entries)} entries to "
+                f"{dialog.result.path}"
+            )
 
     # -------------------------------------------------------------- settings
 

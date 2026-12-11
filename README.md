@@ -10,7 +10,7 @@
 [![Android](https://img.shields.io/badge/Android-Kotlin%20%2B%20Compose-3DDC84.svg)](android/)
 [![Storage](https://img.shields.io/badge/Storage-SQLite%20(WAL)-003366.svg)](#data-format)
 [![Encryption](https://img.shields.io/badge/Encryption-AES--256--GCM%20%2B%20scrypt-crimson.svg)](#encryption)
-[![Tests](https://img.shields.io/badge/Tests-317%20Python%20%2B%205%20Kotlin-success.svg)](#testing)
+[![Tests](https://img.shields.io/badge/Tests-347%20Python%20%2B%205%20Kotlin-success.svg)](#testing)
 [![Version](https://img.shields.io/badge/Version-1.0.0-informational.svg)](python/main.py)
 
 A single SQLite file is the whole diary. Nothing is imported at startup, nothing
@@ -63,7 +63,7 @@ Google Drive connection is an explicit transport, not a background service.
 | Crypto | `cryptography` + BouncyCastle `bcprov` | JCA + BouncyCastle `bcprov` |
 | Network | `google-api-python-client` | `play-services-auth` + OkHttp |
 | Min version | Python 3.10+ | Android 7.0 (API 24) |
-| Tests | 317, no network needed | 4 unit + 1 instrumented |
+| Tests | 347, no network needed | 4 unit + 1 instrumented |
 
 ---
 
@@ -145,6 +145,19 @@ Google Drive connection is an explicit transport, not a background service.
 - A one-off, separately-run importer brings a password-protected **Word** diary
   across: preview first, additive only, safe to re-run after an interruption.
 
+### Export
+
+- Write the whole diary to **Word**, **PDF** or **CSV** from *Export…* on the
+  toolbar (`Ctrl+Shift+E`).
+- Choose **all entries**, the **current search results**, or a **date range**;
+  order by date, title or word count.
+- Tune the document title, font, size, page size, margin, page breaks, word
+  counts and timestamps; CSV exports choose columns, delimiter and header row.
+- The export is a snapshot: it never changes the database, and the exported file
+  is **not encrypted** even when the diary is — the dialog says so first.
+- Exported `.docx` files use the same heading format as the importer, so they
+  can be imported straight back.
+
 ---
 
 ## Architecture
@@ -158,11 +171,12 @@ never the reverse, so the model can be tested with no UI running.
 python/
 ├── main.py          paths · entry model · word counting · AES-256-GCM ·
 │                    SQLite storage · statistics · Drive sync ·
-│                    Word import · entry point
+│                    Word import · Word/PDF/CSV export · entry point
 ├── ui.py            every widget: main window, statistics, import window,
-│                    password / settings / sync dialogs, palette, fonts
+│                    export dialog, password / settings / sync dialogs,
+│                    palette, fonts
 ├── import_word.py   thin launcher for the Word importer
-├── test.py          all 317 tests
+├── test.py          all 347 tests
 └── requirements.txt
 ```
 
@@ -178,6 +192,7 @@ found by searching for its old module name:
 | `# analysis.py` | `analyse`, `Stats`, `Bucket` |
 | `# drive_sync.py` | `DriveSync`, OAuth, upload, download |
 | `# word_import.py` | `.docx` reading, parsing, planning |
+| `# export.py` | Word / PDF / CSV writing, entry selection |
 | `# screenshot.py` | `--screenshot`, renders windows without a main loop |
 | `# main.py` | application entry point and the startup unlock prompt |
 
@@ -192,6 +207,7 @@ The UI layer follows the same convention:
 | `# sync_dialog.py` | Drive connection, transfer, OAuth info |
 | `# analysis_window.py` | statistics window and bar chart |
 | `# import_window.py` | Word import preview and confirm |
+| `# export_dialog.py` | export format, scope, options and output path |
 | `# main_window.py` | the main window, toolbar, list, editor |
 
 ### Android (`android/`)
@@ -470,6 +486,7 @@ authorisation and the token lands in `token.json`.
 | `Ctrl+S` | Save | | `Ctrl+U` | Upload |
 | `Ctrl+F` | Focus search | | `Ctrl+Shift+D` | Download |
 | `Ctrl+R` | Random entry | | `Ctrl+D` | Delete entry |
+| `Ctrl+Shift+E` | Export | | | |
 
 ### Android
 
@@ -519,7 +536,7 @@ development and nothing else.
 
 ## Testing
 
-### Desktop — 317 tests
+### Desktop — 347 tests
 
 ```bash
 cd python
@@ -549,6 +566,7 @@ python test.py StorageTests            # just SQLite storage
 | `NoRuntimeMigrationTests` | nothing migrates or re-imports at startup |
 | `AnalysisTests` | statistics |
 | `ReadTests`, `ParseTests`, `ImportTests` | Word reading, parsing, import planning |
+| `ExportSelectionTests`, `CsvExportTests`, `DocxExportTests`, `PdfExportTests`, `ExportDialogTests` | export selection, CSV/Word/PDF writing, export dialog |
 | `UploadTests`, `DownloadTests`, `NoAutomaticSyncTests`, `ValidateDatabaseTests` | sync behaviour against a fake Drive |
 | `GuiTests`, `ThemeTests`, `FontTests`, `LayoutTests`, `LocaleTests` | widgets, monochrome theme, font chain, layout, locale |
 | `ScrollableDialogTests`, `WheelChainingTests` | dialog scrolling and wheel chaining |
@@ -595,10 +613,10 @@ MyDiary/
 │   └── settings.gradle.kts
 │
 ├── python/                   Desktop client (PySide6)
-│   ├── main.py               model, crypto, storage, stats, sync, import
+│   ├── main.py               model, crypto, storage, stats, sync, import, export
 │   ├── ui.py                 all widgets
 │   ├── import_word.py        Word importer launcher
-│   ├── test.py               317 tests
+│   ├── test.py               347 tests
 │   ├── requirements.txt
 │   └── README.md             full desktop documentation
 │

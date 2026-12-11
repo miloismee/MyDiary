@@ -15,6 +15,7 @@ import main
 import ui
 
 import base64
+import csv
 import googleapiclient.http
 import io
 import json
@@ -38,11 +39,12 @@ from contextlib import contextmanager
 from cryptography.fernet import Fernet
 from datetime import datetime, timezone
 from docx import Document
+from docx.oxml.ns import qn
 from googleapiclient.http import MediaIoBaseUpload
 from pathlib import Path
 from unittest import mock
-from main import ALL_PERIODS, CIPHER_AES_256_GCM, CIPHER_NAME, DAY, DB_FILENAME, DiaryEntry, DriveSync, DriveSyncError, FERNET_TOKEN_PREFIX, GRANULARITY_LABELS, IMPORT_ALL, InvalidDatabaseError, LEGACY_CIPHER_NAME, LocalStorage, MONTH, NONCE_LENGTH, NoEntriesFoundError, NotAWordFileError, NotEncryptedError, PasswordTooShortError, SKIP_EXISTING, SYNC_MARKER_FILENAME, SyncReport, TAG_LENGTH, WrongPasswordError, WrongWordPasswordError, YEAR, analyse, count_words, decrypt_bytes, document_from_bytes, is_encrypted, open_document, open_value, parse_entries, plan_import, read_and_plan, read_entries, run_import, seal_value, today_str, validate_database_file, value_cipher
-from ui import ACCENT_COLOR, APP_LOCALE, AnalysisWindow, BACKGROUND_COLOR, BODY_DEFAULT_SIZE, BODY_FONT_SIZE, CJK_FALLBACK_FONTS, DATE_COLUMN, HEADER_HEIGHT, IMPORT_WINDOW_TITLE, ImportWindow, MAX_LINE_SPACING, MAX_STYLE_SIZE, MODE_CHANGE, MODE_REMOVE, MODE_SET, MODE_UNLOCK, MainWindow, PREFERRED_FONTS, PasswordDialog, QT_DATE_FORMAT, ROLE_SIZES, ROW_HEIGHT, SIDEBAR_MAX_WIDTH, SORT_DATE_ASC, SORT_DATE_DESC, SORT_LABELS, SORT_ROLE, SORT_WORDS_DESC, STYLE_SHEET, SURFACE_COLOR, ScrollableDialog, SettingsDialog, SyncDialog, TABLE_MIN_HEIGHT, TABLE_VISIBLE_ROWS, TEXT_COLOR, TITLE_COLUMN, TITLE_DEFAULT_SIZE, TextStyle, WRITING_FONT_SIZE, _resolve_font_stack, apply_line_height, apply_locale, apply_role_fonts, apply_theme, build_font, load_text_styles, qdate_to_str, reset_text_styles, save_text_styles, set_text_styles, str_to_qdate
+from main import ALL_PERIODS, CIPHER_AES_256_GCM, CIPHER_NAME, DAY, DB_FILENAME, DEFAULT_CSV_COLUMNS, DEFAULT_FONT_SIZE, DiaryEntry, DriveSync, DriveSyncError, EXPORT_SORT_DATE_ASC, EXPORT_SORT_DATE_DESC, EXPORT_SORT_TITLE_ASC, EXPORT_SORT_WORDS_ASC, EXPORT_SORT_WORDS_DESC, ExportError, ExportOptions, FERNET_TOKEN_PREFIX, FORMAT_CSV, FORMAT_DOCX, FORMAT_PDF, GRANULARITY_LABELS, IMPORT_ALL, InvalidDatabaseError, LEGACY_CIPHER_NAME, LocalStorage, MAX_FONT_SIZE, MIN_FONT_SIZE, MONTH, NONCE_LENGTH, NoEntriesFoundError, NotAWordFileError, NotEncryptedError, PAGE_A4, PAGE_LETTER, PasswordTooShortError, SCOPE_ALL, SCOPE_FILTERED, SCOPE_RANGE, SKIP_EXISTING, SYNC_MARKER_FILENAME, SyncReport, TAG_LENGTH, WrongPasswordError, WrongWordPasswordError, YEAR, analyse, count_words, decrypt_bytes, document_from_bytes, export_diary, is_encrypted, open_document, open_value, parse_entries, plan_import, read_and_plan, read_entries, run_import, seal_value, select_entries, today_str, validate_database_file, value_cipher, write_csv, write_docx, write_pdf
+from ui import ACCENT_COLOR, APP_LOCALE, AnalysisWindow, BACKGROUND_COLOR, BODY_DEFAULT_SIZE, BODY_FONT_SIZE, CJK_FALLBACK_FONTS, DATE_COLUMN, ENCRYPTED_WARNING, EXPORT_WINDOW_TITLE, ExportDialog, ExportThread, HEADER_HEIGHT, IMPORT_WINDOW_TITLE, ImportWindow, MAX_LINE_SPACING, MAX_STYLE_SIZE, MODE_CHANGE, MODE_REMOVE, MODE_SET, MODE_UNLOCK, MainWindow, PREFERRED_FONTS, PasswordDialog, QT_DATE_FORMAT, ROLE_SIZES, ROW_HEIGHT, SIDEBAR_MAX_WIDTH, SORT_DATE_ASC, SORT_DATE_DESC, SORT_LABELS, SORT_ROLE, SORT_WORDS_DESC, STYLE_SHEET, SURFACE_COLOR, ScrollableDialog, SettingsDialog, SyncDialog, TABLE_MIN_HEIGHT, TABLE_VISIBLE_ROWS, TEXT_COLOR, TITLE_COLUMN, TITLE_DEFAULT_SIZE, TextStyle, WRITING_FONT_SIZE, _resolve_font_stack, apply_line_height, apply_locale, apply_role_fonts, apply_theme, build_font, load_text_styles, qdate_to_str, reset_text_styles, save_text_styles, set_text_styles, str_to_qdate
 
 
 # One QApplication for all three GUI suites, built before any widget exists.
@@ -1129,6 +1131,424 @@ __all__ = ["ReadTests", "ParseTests", "ImportTests"]
 
 
 # --------------------------------------------------------------------------
+# test_export.py
+# --------------------------------------------------------------------------
+
+"""Export tests: selection, CSV, Word, PDF and the export dialog."""
+
+
+class ExportSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.entries = {
+            "1": DiaryEntry(
+                id="1", date="2026-01-02", title="Rain", body="one two"
+            ),
+            "2": DiaryEntry(
+                id="2", date="2025-12-31", title="Snow", body="three"
+            ),
+            "3": DiaryEntry(id="3", date="2026-02-03", title="", body=""),
+        }
+
+    def test_all_entries_in_date_order(self):
+        result = select_entries(self.entries, ExportOptions())
+        self.assertEqual([entry.id for entry in result], ["2", "1"])
+
+    def test_empty_entries_are_skipped_by_default(self):
+        self.assertNotIn(
+            "3", [entry.id for entry in select_entries(self.entries)]
+        )
+
+    def test_empty_entries_can_be_kept(self):
+        result = select_entries(
+            self.entries, ExportOptions(include_empty=True)
+        )
+        self.assertEqual([entry.id for entry in result], ["2", "1", "3"])
+
+    def test_filtered_scope_uses_the_visible_ids(self):
+        options = ExportOptions(scope=SCOPE_FILTERED, entry_ids={"1"})
+        result = select_entries(self.entries, options)
+        self.assertEqual([entry.id for entry in result], ["1"])
+
+    def test_range_scope(self):
+        options = ExportOptions(
+            scope=SCOPE_RANGE,
+            date_from="2026-01-01",
+            date_to="2026-01-31",
+        )
+        result = select_entries(self.entries, options)
+        self.assertEqual([entry.id for entry in result], ["1"])
+
+    def test_range_rejects_unusable_dates(self):
+        with self.assertRaises(ExportError):
+            select_entries(
+                self.entries,
+                ExportOptions(scope=SCOPE_RANGE, date_from="not-a-date"),
+            )
+        with self.assertRaises(ExportError):
+            select_entries(
+                self.entries,
+                ExportOptions(
+                    scope=SCOPE_RANGE,
+                    date_from="2026-02-01",
+                    date_to="2026-01-01",
+                ),
+            )
+
+    def test_sort_orders(self):
+        self.assertEqual(
+            [entry.id for entry in select_entries(
+                self.entries, ExportOptions(sort=EXPORT_SORT_DATE_DESC)
+            )],
+            ["1", "2"],
+        )
+        self.assertEqual(
+            [entry.id for entry in select_entries(
+                self.entries, ExportOptions(sort=EXPORT_SORT_TITLE_ASC)
+            )],
+            ["1", "2"],
+        )
+        self.assertEqual(
+            [entry.id for entry in select_entries(
+                self.entries, ExportOptions(sort=EXPORT_SORT_WORDS_ASC)
+            )],
+            ["2", "1"],
+        )
+        self.assertEqual(
+            [entry.id for entry in select_entries(
+                self.entries, ExportOptions(sort=EXPORT_SORT_WORDS_DESC)
+            )],
+            ["1", "2"],
+        )
+
+
+class ExportBase(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="mydiary-export-"))
+        self.entries = [
+            DiaryEntry(
+                id="1",
+                date="2026-01-02",
+                title='Rain, "quotes"',
+                body="It rained all afternoon.\nThe river rose.",
+            ),
+            DiaryEntry(
+                id="2",
+                date="2026-02-03",
+                title="今天天氣很好",
+                body="今天天氣很好。\nHello world.",
+            ),
+        ]
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+class CsvExportTests(ExportBase):
+    def test_header_columns_and_bom(self):
+        path = self.root / "diary.csv"
+        write_csv(path, self.entries, ExportOptions(fmt=FORMAT_CSV))
+        raw = path.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        self.assertEqual(rows[0], ["Date", "Title", "Body", "Words"])
+        self.assertEqual(rows[1][0], "2026-01-02")
+        self.assertEqual(rows[1][1], 'Rain, "quotes"')
+        self.assertEqual(rows[1][2], "It rained all afternoon.\nThe river rose.")
+        self.assertEqual(rows[1][3], "7")
+
+    def test_cjk_survives(self):
+        path = self.root / "diary.csv"
+        write_csv(path, self.entries, ExportOptions(fmt=FORMAT_CSV))
+        rows = list(
+            csv.reader(
+                io.StringIO(path.read_bytes().decode("utf-8-sig"))
+            )
+        )
+        self.assertEqual(rows[2][1], "今天天氣很好")
+        self.assertIn("今天天氣很好。", rows[2][2])
+
+    def test_custom_columns_delimiter_and_header(self):
+        path = self.root / "diary.csv"
+        options = ExportOptions(
+            fmt=FORMAT_CSV,
+            delimiter=";",
+            header=False,
+            columns=("title",),
+        )
+        write_csv(path, self.entries, options)
+        rows = list(
+            csv.reader(
+                io.StringIO(path.read_bytes().decode("utf-8-sig")),
+                delimiter=";",
+            )
+        )
+        self.assertEqual(rows[0], ['Rain, "quotes"'])
+
+    def test_no_columns_is_an_error(self):
+        with self.assertRaises(ExportError):
+            write_csv(
+                self.root / "diary.csv",
+                self.entries,
+                ExportOptions(fmt=FORMAT_CSV, columns=()),
+            )
+
+
+class DocxExportTests(ExportBase):
+    def test_heading_styles_and_roundtrip(self):
+        path = self.root / "diary.docx"
+        write_docx(path, self.entries, ExportOptions(fmt=FORMAT_DOCX))
+
+        document = Document(path)
+        headings = [
+            paragraph.text
+            for paragraph in document.paragraphs
+            if paragraph.style.name == "Heading 2"
+        ]
+        self.assertEqual(
+            headings, ["2026-01-02 Rain, \"quotes\"", "2026-02-03 今天天氣很好"]
+        )
+
+        back = read_entries(path)
+        self.assertEqual(len(back), 2)
+        self.assertEqual(back[0].date, "2026-01-02")
+        self.assertEqual(back[0].title, 'Rain, "quotes"')
+        self.assertEqual(
+            back[0].body, "It rained all afternoon.\nThe river rose."
+        )
+        self.assertEqual(back[1].title, "今天天氣很好")
+
+    def test_optional_notes_appear(self):
+        path = self.root / "diary.docx"
+        write_docx(
+            path,
+            self.entries,
+            ExportOptions(
+                fmt=FORMAT_DOCX,
+                show_word_count=True,
+                show_metadata=True,
+            ),
+        )
+        text = "\n".join(p.text for p in Document(path).paragraphs)
+        self.assertIn("7 words", text)
+        self.assertIn("Created ", text)
+        self.assertIn("Updated ", text)
+
+    def test_page_break_before_each_entry_after_the_first(self):
+        path = self.root / "diary.docx"
+        write_docx(
+            path,
+            self.entries,
+            ExportOptions(fmt=FORMAT_DOCX, page_break=True),
+        )
+        headings = [
+            paragraph
+            for paragraph in Document(path).paragraphs
+            if paragraph.style.name == "Heading 2"
+        ]
+        self.assertFalse(headings[0].paragraph_format.page_break_before)
+        self.assertTrue(headings[1].paragraph_format.page_break_before)
+
+    def test_font_is_written_to_the_document_style(self):
+        path = self.root / "diary.docx"
+        write_docx(
+            path,
+            self.entries,
+            ExportOptions(
+                fmt=FORMAT_DOCX, font_families=("Times New Roman",)
+            ),
+        )
+        document = Document(path)
+        self.assertEqual(document.styles["Normal"].font.name, "Times New Roman")
+        fonts = (
+            document.styles["Normal"]
+            .element.get_or_add_rPr()
+            .get_or_add_rFonts()
+        )
+        self.assertEqual(fonts.get(qn("w:eastAsia")), "Times New Roman")
+
+    def test_page_size_and_margin(self):
+        path = self.root / "diary.docx"
+        write_docx(
+            path,
+            self.entries,
+            ExportOptions(
+                fmt=FORMAT_DOCX, page_size=PAGE_LETTER, margin_mm=25
+            ),
+        )
+        section = Document(path).sections[0]
+        self.assertAlmostEqual(section.page_width.inches, 8.5, places=1)
+        self.assertAlmostEqual(section.page_height.inches, 11, places=1)
+        self.assertAlmostEqual(section.left_margin.mm, 25, places=0)
+
+
+class PdfExportTests(ExportBase):
+    def test_pdf_is_written(self):
+        path = self.root / "diary.pdf"
+        write_pdf(path, self.entries, ExportOptions(fmt=FORMAT_PDF))
+        raw = path.read_bytes()
+        self.assertTrue(raw.startswith(b"%PDF-"))
+        self.assertGreater(len(raw), 1000)
+
+    def test_page_break_and_letter_size(self):
+        path = self.root / "diary.pdf"
+        write_pdf(
+            path,
+            self.entries,
+            ExportOptions(
+                fmt=FORMAT_PDF,
+                page_size=PAGE_LETTER,
+                page_break=True,
+                margin_mm=10,
+            ),
+        )
+        self.assertTrue(path.read_bytes().startswith(b"%PDF-"))
+
+    def test_nothing_to_export_is_an_error(self):
+        with self.assertRaises(ExportError):
+            export_diary(
+                self.root / "empty.pdf", {}, ExportOptions(fmt=FORMAT_PDF)
+            )
+
+    def test_export_diary_reports_the_result(self):
+        path = self.root / "diary.pdf"
+        result = export_diary(
+            path, self.entries, ExportOptions(fmt=FORMAT_PDF)
+        )
+        self.assertEqual(result.entries, 2)
+        self.assertEqual(
+            result.words, sum(entry.word_count for entry in self.entries)
+        )
+        self.assertEqual(result.path, path)
+        self.assertEqual(result.fmt, FORMAT_PDF)
+
+
+class ExportDialogTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="mydiary-export-dialog-"))
+        self.settings = QSettings(
+            str(self.root / "settings.ini"), QSettings.IniFormat
+        )
+        self.entries = {
+            "1": DiaryEntry(
+                id="1", date="2026-01-02", title="Rain", body="one two"
+            ),
+            "2": DiaryEntry(id="2", date="2026-03-04", title="", body=""),
+        }
+        self.dialog = ExportDialog(
+            None,
+            self.entries,
+            {"1"},
+            encrypted=True,
+            settings=self.settings,
+        )
+        self.dialog.show()
+        _app.processEvents()
+
+    def tearDown(self):
+        self.dialog._thread = None
+        self.dialog.close()
+        self.dialog.deleteLater()
+        self.settings.clear()
+        self.settings.sync()
+        shutil.rmtree(self.root, ignore_errors=True)
+        _app.processEvents()
+
+    def test_summary_skips_empty_entries(self):
+        self.assertIn("1 entry", self.dialog.summary_label.text())
+        self.dialog.include_empty_check.setChecked(True)
+        self.assertIn("2 entries", self.dialog.summary_label.text())
+
+    def test_filtered_scope_uses_the_visible_entries(self):
+        self.dialog.scope_combo.setCurrentIndex(
+            self.dialog.scope_combo.findData(SCOPE_FILTERED)
+        )
+        self.assertIn("1 entry", self.dialog.summary_label.text())
+
+    def test_range_scope_shows_the_date_editors(self):
+        self.assertFalse(self.dialog.range_widget.isVisible())
+        self.dialog.scope_combo.setCurrentIndex(
+            self.dialog.scope_combo.findData(SCOPE_RANGE)
+        )
+        _app.processEvents()
+        self.assertTrue(self.dialog.range_widget.isVisible())
+
+    def test_format_toggles_option_groups(self):
+        self.dialog.format_combo.setCurrentIndex(
+            self.dialog.format_combo.findData(FORMAT_PDF)
+        )
+        _app.processEvents()
+        self.assertTrue(self.dialog._page_group.isVisible())
+        self.assertFalse(self.dialog._csv_group.isVisible())
+
+        self.dialog.format_combo.setCurrentIndex(
+            self.dialog.format_combo.findData(FORMAT_CSV)
+        )
+        _app.processEvents()
+        self.assertFalse(self.dialog._page_group.isVisible())
+        self.assertTrue(self.dialog._csv_group.isVisible())
+
+    def test_default_path_follows_the_format(self):
+        self.assertTrue(self.dialog.path_edit.text().endswith(".docx"))
+        self.dialog.format_combo.setCurrentIndex(
+            self.dialog.format_combo.findData(FORMAT_PDF)
+        )
+        self.assertTrue(self.dialog.path_edit.text().endswith(".pdf"))
+
+    def test_encrypted_diary_shows_a_warning(self):
+        labels = [label.text() for label in self.dialog.findChildren(QLabel)]
+        self.assertIn(ENCRYPTED_WARNING, labels)
+
+    def test_csv_without_a_column_disables_export(self):
+        self.dialog.format_combo.setCurrentIndex(
+            self.dialog.format_combo.findData(FORMAT_CSV)
+        )
+        for check in self.dialog._column_boxes.values():
+            check.setChecked(False)
+        self.assertFalse(self.dialog.export_btn.isEnabled())
+
+    def test_empty_diary_disables_export(self):
+        dialog = ExportDialog(
+            None,
+            {"empty": DiaryEntry(id="empty", date="2026-01-01")},
+            settings=self.settings,
+        )
+        try:
+            self.assertFalse(dialog.export_btn.isEnabled())
+        finally:
+            dialog.deleteLater()
+
+    def test_preferences_are_remembered(self):
+        self.dialog.format_combo.setCurrentIndex(
+            self.dialog.format_combo.findData(FORMAT_PDF)
+        )
+        self.dialog.size_spin.setValue(16)
+        target = self.root / "diary.pdf"
+        self.dialog._save_preferences(self.dialog._options(), target)
+
+        second = ExportDialog(
+            None, self.entries, {"1"}, settings=self.settings
+        )
+        try:
+            self.assertEqual(second.format_combo.currentData(), FORMAT_PDF)
+            self.assertEqual(second.size_spin.value(), 16)
+            saved = Path(second.path_edit.text())
+            self.assertEqual(saved.parent, self.root)
+            self.assertEqual(saved.suffix, ".pdf")
+        finally:
+            second.deleteLater()
+
+    def test_target_path_adds_the_extension(self):
+        self.dialog.format_combo.setCurrentIndex(
+            self.dialog.format_combo.findData(FORMAT_CSV)
+        )
+        self.dialog.path_edit.setText(str(self.root / "report"))
+        self.assertEqual(
+            self.dialog._target_path(), self.root / "report.csv"
+        )
+
+
+
+# --------------------------------------------------------------------------
 # test_sync.py
 # --------------------------------------------------------------------------
 
@@ -1842,6 +2262,25 @@ class DisconnectTests(TransferTestBase):
         self.assertFalse((self.storage.root / SYNC_MARKER_FILENAME).exists())
 
 
+class DriveAuthScopeTests(unittest.TestCase):
+    """The sign-in request must ask Google only for the Drive scope.
+
+    Regression: the export feature once defined ``SCOPES`` again at module
+    level as ``("all", "filtered", "range")``. That shadowed the Drive list, so
+    every sign-in asked for three nonexistent scopes and Google answered
+    ``Error 400: invalid_scope``.
+    """
+
+    def test_the_drive_scope_is_the_drive_file_scope(self):
+        self.assertEqual(
+            main.SCOPES, ["https://www.googleapis.com/auth/drive.file"]
+        )
+
+    def test_the_export_scopes_have_their_own_name(self):
+        self.assertEqual(main.EXPORT_SCOPES, ("all", "filtered", "range"))
+        self.assertIsNot(main.SCOPES, main.EXPORT_SCOPES)
+
+
 class ReplaceDatabaseTests(unittest.TestCase):
     """LocalStorage.replace_database is the dangerous part, so test it alone."""
 
@@ -2201,6 +2640,9 @@ class GuiTests(unittest.TestCase):
         with answer(button):
             self.window.list_widget.setCurrentRow(row)
         _app.processEvents()
+        # Discarding queues a debounced sidebar rebuild; let it run before the
+        # next row lookup.
+        QTest.qWait(300)
 
     def _delete_without_dialog(self) -> None:
         with answer(QMessageBox.Yes):
@@ -2403,15 +2845,16 @@ class GuiTests(unittest.TestCase):
 
     def test_word_count_label_updates_live(self):
         self.window.editor.setPlainText("one two three four")
-        _app.processEvents()
+        # The count is debounced while typing, so let the timer fire.
+        QTest.qWait(250)
         self.assertEqual(self.window.word_count_label.text(), "Words: 4")
         self.window.editor.setPlainText("one two three")
-        _app.processEvents()
+        QTest.qWait(250)
         self.assertEqual(self.window.word_count_label.text(), "Words: 3")
 
     def test_cjk_word_count_still_works(self):
         self.window.editor.setPlainText("今天天氣很好")
-        _app.processEvents()
+        QTest.qWait(250)
         self.assertEqual(self.window.word_count_label.text(), "Words: 6")
 
     def test_sorting_by_word_count(self):
@@ -3560,11 +4003,12 @@ class LayoutTests(unittest.TestCase):
 
     # ------------------------------------------------------------ toolbar
 
-    def test_top_row_has_the_three_features_plus_the_two_transfers(self):
+    def test_top_row_has_the_features_plus_the_two_transfers(self):
         texts = toolbar_texts(self.window)
         self.assertEqual(texts[0], "New Entry")
         self.assertEqual(texts[1], "Statistics")
-        self.assertEqual(texts[2], "Random Entry")
+        self.assertEqual(texts[2], "Export...")
+        self.assertEqual(texts[3], "Random Entry")
         self.assertIn("Upload", texts)
         self.assertIn("Download", texts)
         self.assertLess(
@@ -4389,7 +4833,8 @@ class MainWindowStyleTests(unittest.TestCase):
         self.window.apply_text_styles()
         self.window.new_entry()
         self.window.editor.setPlainText("one\ntwo\nthree")
-        _app.processEvents()
+        # Line-height formatting is deferred until typing pauses.
+        QTest.qWait(500)
         block = self.window.editor.document().begin()
         self.assertGreater(block.blockFormat().lineHeight(), 0)
 
