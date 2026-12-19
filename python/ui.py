@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import main
 
+import gc
 import os
 import random
 
-from PySide6.QtCore import QDate, QEvent, QLocale, QSettings, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QKeySequence, QPalette, QTextBlockFormat, QTextCursor
-from PySide6.QtWidgets import QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStatusBar, QTableWidget, QTableWidgetItem, QTextEdit, QToolBar, QVBoxLayout, QWidget
+from PySide6.QtCore import QDate, QEvent, QLocale, QRect, QRectF, QSettings, QSize, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QKeySequence, QPainter, QPalette, QPen, QTextBlockFormat, QTextCursor
+from PySide6.QtWidgets import QAbstractItemView, QAbstractScrollArea, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QTableWidget, QTableWidgetItem, QTextEdit, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 from dataclasses import dataclass
 from pathlib import Path
-from main import ALL_PERIODS, CREDENTIALS_URL, DAY, DiaryEntry, DriveAuthError, DriveSync, DriveSyncError, GRANULARITY_LABELS, IMPORT_ALL, ImportPlan, LocalStorage, MIN_PASSWORD_LENGTH, MONTH, PasswordTooShortError, SKIP_EXISTING, SyncReport, WordImportError, WrongPasswordError, YEAR, analyse, count_words, is_encrypted, now_iso, plan_import, read_entries, run_import, today_str, unlock_storage, validate_password
+from main import ALL_PERIODS, CREDENTIALS_URL, DAY, DiaryEntry, DriveAuthError, DriveSync, DriveSyncError, EncryptionDowngradeError, GRANULARITY_LABELS, IMPORT_ALL, ImportPlan, LocalStorage, MIN_PASSWORD_LENGTH, MONTH, NotEncryptedError, PasswordTooShortError, SKIP_EXISTING, SyncReport, WordImportError, WrongPasswordError, YEAR, analyse, count_words, is_encrypted, is_encrypted_header, now_iso, plan_import, read_entries, run_import, today_str, unlock_storage, validate_password
 
 
 # --------------------------------------------------------------------------
@@ -77,6 +78,110 @@ HIGHLIGHT_BG = SELECTION_COLOR
 WINDOW_COLOR = SURFACE_COLOR
 ACCENT_COLOR = TEXT_COLOR
 ACCENT_DARK_COLOR = TEXT_COLOR
+
+THEME_LIGHT = "light"
+THEME_DARK = "dark"
+THEME_LABELS = {
+    THEME_LIGHT: "Light",
+    THEME_DARK: "Dark",
+}
+THEME_SETTING_KEY = "appearance/theme"
+AUTO_LOCK_SETTING_KEY = "security/auto_lock_minutes"
+DEFAULT_AUTO_LOCK_MINUTES = 15
+MIN_AUTO_LOCK_MINUTES = 0
+MAX_AUTO_LOCK_MINUTES = 240
+
+# Soft dark palette (charcoal/slate grey, never pure #000000).
+DARK_BACKGROUND_COLOR = "#25262b"
+DARK_SURFACE_COLOR = "#1c1d21"
+DARK_SURFACE_ALT_COLOR = "#2f3137"
+DARK_SELECTION_COLOR = "#3e424b"
+DARK_HOVER_COLOR = "#34373f"
+DARK_BORDER_COLOR = "#383a42"
+DARK_BORDER_STRONG_COLOR = "#505460"
+DARK_TEXT_COLOR = "#e6e8ec"
+DARK_TEXT_MUTED_COLOR = "#9ba0aa"
+DARK_ACCENT_COLOR = "#d8dce3"
+DARK_TEXT_ON_ACCENT_COLOR = "#1c1d21"
+
+_current_theme = THEME_LIGHT
+
+
+def current_theme() -> str:
+    return _current_theme
+
+
+def set_current_theme(theme: str) -> None:
+    global _current_theme
+    _current_theme = THEME_DARK if theme == THEME_DARK else THEME_LIGHT
+
+
+def load_theme(settings) -> str:
+    if settings is None:
+        return THEME_LIGHT
+    val = str(settings.value(THEME_SETTING_KEY, THEME_LIGHT) or THEME_LIGHT).strip().lower()
+    return THEME_DARK if val == THEME_DARK else THEME_LIGHT
+
+
+def save_theme(settings, theme: str) -> None:
+    if settings is None:
+        return
+    settings.setValue(THEME_SETTING_KEY, THEME_DARK if theme == THEME_DARK else THEME_LIGHT)
+    settings.sync()
+
+
+def load_auto_lock_minutes(settings) -> int:
+    if settings is None:
+        return DEFAULT_AUTO_LOCK_MINUTES
+    raw = settings.value(AUTO_LOCK_SETTING_KEY, DEFAULT_AUTO_LOCK_MINUTES)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_AUTO_LOCK_MINUTES
+    return min(max(value, MIN_AUTO_LOCK_MINUTES), MAX_AUTO_LOCK_MINUTES)
+
+
+def save_auto_lock_minutes(settings, minutes: int) -> None:
+    if settings is None:
+        return
+    clamped = min(max(int(minutes), MIN_AUTO_LOCK_MINUTES), MAX_AUTO_LOCK_MINUTES)
+    settings.setValue(AUTO_LOCK_SETTING_KEY, clamped)
+    settings.sync()
+
+
+def theme_colors(theme: str | None = None) -> dict[str, str]:
+    active = theme or _current_theme
+    if active == THEME_DARK:
+        return {
+            "bg": DARK_BACKGROUND_COLOR,
+            "surface": DARK_SURFACE_COLOR,
+            "surface_alt": DARK_SURFACE_ALT_COLOR,
+            "selection": DARK_SELECTION_COLOR,
+            "hover": DARK_HOVER_COLOR,
+            "border": DARK_BORDER_COLOR,
+            "border_strong": DARK_BORDER_STRONG_COLOR,
+            "text": DARK_TEXT_COLOR,
+            "text_muted": DARK_TEXT_MUTED_COLOR,
+            "accent": DARK_ACCENT_COLOR,
+            "text_on_accent": DARK_TEXT_ON_ACCENT_COLOR,
+            "btn_hover": "#c5cad3",
+            "btn_pressed": "#b3b8c2",
+        }
+    return {
+        "bg": BACKGROUND_COLOR,
+        "surface": SURFACE_COLOR,
+        "surface_alt": SURFACE_ALT_COLOR,
+        "selection": SELECTION_COLOR,
+        "hover": HOVER_COLOR,
+        "border": BORDER_COLOR,
+        "border_strong": BORDER_STRONG_COLOR,
+        "text": TEXT_COLOR,
+        "text_muted": TEXT_MUTED_COLOR,
+        "accent": TEXT_COLOR,
+        "text_on_accent": TEXT_ON_DARK_COLOR,
+        "btn_hover": "#242424",
+        "btn_pressed": "#3d3d3d",
+    }
 
 # QDate.toString() only reliably accepts the Qt format syntax in PySide6, so we
 # go through ISODate (yyyy-MM-dd) which is byte-identical to models.DATE_FORMAT.
@@ -150,6 +255,18 @@ ROLE_SIZES = {
 }
 
 _font_stack: list[str] | None = None
+_cached_sorted_families: list[str] | None = None
+
+
+def cached_font_families() -> list[str]:
+    """Query and sort system font families once per session."""
+    global _cached_sorted_families
+    if _cached_sorted_families is not None:
+        return _cached_sorted_families
+    if QApplication.instance() is None:
+        return []
+    _cached_sorted_families = sorted(QFontDatabase.families())
+    return _cached_sorted_families
 
 
 def _resolve_font_stack() -> list[str]:
@@ -175,7 +292,7 @@ def _resolve_font_stack() -> list[str]:
         _font_stack = list(wanted)
         return _font_stack
 
-    installed = set(QFontDatabase.families())
+    installed = set(cached_font_families())
     if not installed:
         # A headless Qt build reports no families at all. Passing the full list
         # is harmless: Qt ignores names it cannot resolve.
@@ -372,162 +489,208 @@ def apply_line_height(editor, line_height: int) -> None:
 
 # --- style sheet -----------------------------------------------------------
 
-STYLE_SHEET = f"""
+def build_style_sheet(c: dict[str, str]) -> str:
+    return f"""
 QMainWindow, QDialog {{
-    background: {SURFACE_COLOR}; color: {TEXT_COLOR};
+    background: {c["surface"]}; color: {c["text"]};
 }}
 QWidget {{
-    color: {TEXT_COLOR};
+    color: {c["text"]};
     font-size: {BODY_FONT_SIZE}pt;
 }}
 
 /* --- toolbar --- */
 QToolBar {{
-    background: {BACKGROUND_COLOR};
+    background: {c["bg"]};
     border: none;
-    border-bottom: 1px solid {BORDER_COLOR};
-    padding: 4px 8px;
-    spacing: 4px;
+    border-bottom: 1px solid {c["border"]};
+    padding: 6px 12px;
+    spacing: 6px;
 }}
 QToolBar QToolButton {{
-    background: {HOVER_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 5px;
-    padding: 4px 11px;
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 6px;
+    padding: 5px 12px;
     margin: 0 1px;
+    font-weight: 500;
 }}
 QToolBar QToolButton:hover {{
-    background: {SELECTION_COLOR}; border-color: {BORDER_STRONG_COLOR};
+    background: {c["hover"]}; border-color: {c["border_strong"]};
 }}
-QToolBar QToolButton:pressed {{ background: {SURFACE_ALT_COLOR}; }}
+QToolBar QToolButton:pressed {{ background: {c["selection"]}; }}
 QToolBar QToolButton:disabled {{
-    background: {SURFACE_COLOR}; color: {TEXT_MUTED_COLOR};
-    border-color: {BORDER_COLOR};
+    background: {c["surface"]}; color: {c["text_muted"]};
+    border-color: {c["border"]};
 }}
 QToolBar::separator {{
-    background: {BORDER_COLOR}; width: 1px; margin: 3px 6px;
+    background: {c["border"]}; width: 1px; margin: 4px 6px;
 }}
 
 /* --- text inputs ---
    QTextEdit appears in the selector list because the body editor is one, and
    the role rules below set point sizes in code rather than here, so that a
    size chosen in Settings is not overwritten by the style sheet. */
-QLineEdit, QDateEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 4px;
-    padding: 3px 6px;
-    selection-background-color: {SELECTION_COLOR};
-    selection-color: {TEXT_COLOR};
+QLineEdit, QDateEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 6px;
+    padding: 4px 8px;
+    selection-background-color: {c["selection"]};
+    selection-color: {c["text"]};
 }}
-QLineEdit:hover, QDateEdit:hover, QComboBox:hover, QSpinBox:hover {{
-    border-color: {BORDER_STRONG_COLOR};
+QLineEdit:hover, QDateEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
+    border-color: {c["border_strong"]};
 }}
 QLineEdit:focus, QDateEdit:focus, QPlainTextEdit:focus,
-QTextEdit:focus, QComboBox:focus, QSpinBox:focus {{
-    border: 1px solid {TEXT_COLOR};
+QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+    border: 1px solid {c["accent"]};
 }}
-QLineEdit:disabled, QDateEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
-    background: {SURFACE_COLOR}; color: {TEXT_MUTED_COLOR};
+QLineEdit:disabled, QDateEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
+    background: {c["surface"]}; color: {c["text_muted"]};
 }}
 /* The entry title reads as a document heading rather than a form field. The
    family, size and weight come from apply_role_fonts() so Settings can change
    them; only the padding and border are decided here. */
 QLineEdit[role="heading"] {{
     font-weight: bold;
-    padding: 4px 7px;
+    padding: 5px 8px;
+    border-radius: 6px;
 }}
 /* Diary text gets a touch more size, since it is what gets read. */
 QPlainTextEdit[role="writing"], QTextEdit[role="writing"] {{
-    padding: 6px 8px;
-    border-radius: 5px;
+    padding: 12px 14px;
+    border-radius: 8px;
 }}
 QComboBox::drop-down {{ border: none; width: 18px; }}
 QComboBox::down-arrow {{
     width: 0; height: 0;
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
-    border-top: 5px solid {TEXT_COLOR};
+    border-top: 5px solid {c["text"]};
     margin-right: 7px;
 }}
 QComboBox QAbstractItemView {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_STRONG_COLOR};
-    border-radius: 4px;
-    padding: 3px;
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border_strong"]};
+    border-radius: 6px;
+    padding: 4px;
     outline: none;
-    selection-background-color: {SELECTION_COLOR};
-    selection-color: {TEXT_COLOR};
+    selection-background-color: {c["selection"]};
+    selection-color: {c["text"]};
 }}
 
-/* --- entry list --- */
-QListWidget {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 5px;
+/* --- entry list & directory tree --- */
+QListWidget, QTreeWidget {{
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
     outline: none;
     padding: 3px;
+}}
+QTreeWidget {{
+    show-decoration-selected: 1;
 }}
 QListWidget::item {{
     padding: 4px 7px;
-    border-radius: 4px;
-    color: {TEXT_COLOR};
+    border-radius: 5px;
+    color: {c["text"]};
     border-left: 2px solid transparent;
 }}
-QListWidget::item:hover {{
-    background: {HOVER_COLOR}; color: {TEXT_COLOR};
+QTreeWidget::item {{
+    padding: 3px 4px;
+    border-radius: 4px;
+    color: {c["text"]};
+}}
+QListWidget::item:hover, QTreeWidget::item:hover {{
+    background: {c["hover"]}; color: {c["text"]};
+}}
+QTreeWidget::branch:hover {{
+    background: {c["hover"]};
 }}
 QListWidget::item:selected {{
-    background: {SELECTION_COLOR};
-    color: {TEXT_COLOR};
-    border-left: 2px solid {TEXT_COLOR};
+    background: {c["selection"]};
+    color: {c["text"]};
+    border-left: 2px solid {c["accent"]};
 }}
-QListWidget::item:selected:hover {{
-    background: {SELECTION_COLOR}; color: {TEXT_COLOR};
+QTreeWidget::item:selected {{
+    background: {c["selection"]};
+    color: {c["text"]};
+}}
+QTreeWidget::branch:selected {{
+    background: {c["selection"]};
+}}
+QListWidget::item:selected:hover, QTreeWidget::item:selected:hover {{
+    background: {c["selection"]}; color: {c["text"]};
+}}
+
+/* --- cards & dividers --- */
+QFrame[role="card"] {{
+    background: {c["bg"]};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
+}}
+QFrame[role="divider"] {{
+    background: {c["border"]};
+    border: none;
 }}
 
 /* --- buttons --- */
 QPushButton {{
-    background: {TEXT_COLOR};
-    color: {TEXT_ON_DARK_COLOR};
-    border: 1px solid {TEXT_COLOR};
-    border-radius: 4px;
-    padding: 4px 13px;
+    background: {c["accent"]};
+    color: {c["text_on_accent"]};
+    border: 1px solid {c["accent"]};
+    border-radius: 6px;
+    padding: 5px 14px;
     font-weight: 600;
 }}
-QPushButton:hover {{ background: #242424; border-color: #242424; }}
-QPushButton:pressed {{ background: #3d3d3d; }}
+QPushButton:hover {{ background: {c["btn_hover"]}; border-color: {c["btn_hover"]}; }}
+QPushButton:pressed {{ background: {c["btn_pressed"]}; }}
 QPushButton:disabled {{
-    background: {SURFACE_COLOR};
-    color: {TEXT_MUTED_COLOR};
-    border-color: {BORDER_COLOR};
+    background: {c["surface"]};
+    color: {c["text_muted"]};
+    border-color: {c["border"]};
 }}
 QPushButton[flat="true"] {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_STRONG_COLOR};
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border_strong"]};
     font-weight: 600;
 }}
 QPushButton[flat="true"]:hover {{
-    background: {HOVER_COLOR}; border-color: {TEXT_COLOR};
+    background: {c["hover"]}; border-color: {c["accent"]};
 }}
 QPushButton[danger="true"] {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {TEXT_COLOR};
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["accent"]};
 }}
-QPushButton[danger="true"]:hover {{ background: {TEXT_COLOR}; color: {TEXT_ON_DARK_COLOR}; }}
+QPushButton[danger="true"]:hover {{ background: {c["accent"]}; color: {c["text_on_accent"]}; }}
+QPushButton[role="iconBtn"] {{
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-weight: 600;
+}}
+QPushButton[role="iconBtn"]:hover {{
+    background: {c["hover"]}; border-color: {c["border_strong"]};
+}}
+QPushButton[role="iconBtn"]:pressed {{
+    background: {c["selection"]};
+}}
 
 /* --- containers --- */
 QGroupBox {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 5px;
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
     margin-top: 11px;
     padding: 10px 9px 9px 9px;
 }}
@@ -536,120 +699,124 @@ QGroupBox::title {{
     subcontrol-position: top left;
     left: 9px;
     padding: 1px 6px;
-    color: {TEXT_COLOR};
+    color: {c["text"]};
     font-weight: 600;
 }}
 QTabWidget::pane {{
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 5px;
-    background: {BACKGROUND_COLOR};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
+    background: {c["bg"]};
     top: -1px;
 }}
 QTabBar::tab {{
-    background: {SURFACE_COLOR};
-    color: {TEXT_MUTED_COLOR};
+    background: {c["surface"]};
+    color: {c["text_muted"]};
     padding: 5px 13px;
-    border: 1px solid {BORDER_COLOR};
+    border: 1px solid {c["border"]};
     border-bottom: 2px solid transparent;
-    border-top-left-radius: 4px;
-    border-top-right-radius: 4px;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
     margin-right: 2px;
 }}
 QTabBar::tab:selected {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border-bottom: 2px solid {TEXT_COLOR};
+    background: {c["bg"]};
+    color: {c["text"]};
+    border-bottom: 2px solid {c["accent"]};
 }}
-QTabBar::tab:hover:!selected {{ background: {HOVER_COLOR}; }}
+QTabBar::tab:hover:!selected {{ background: {c["hover"]}; }}
 
 /* --- tables --- */
 QTableWidget {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 5px;
-    gridline-color: {SURFACE_ALT_COLOR};
-    alternate-background-color: {SURFACE_COLOR};
-    selection-background-color: {SELECTION_COLOR};
-    selection-color: {TEXT_COLOR};
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
+    gridline-color: {c["surface_alt"]};
+    alternate-background-color: {c["surface"]};
+    selection-background-color: {c["selection"]};
+    selection-color: {c["text"]};
 }}
 QHeaderView::section {{
-    background: {SURFACE_ALT_COLOR};
-    color: {TEXT_COLOR};
+    background: {c["surface_alt"]};
+    color: {c["text"]};
     border: none;
-    border-bottom: 2px solid {TEXT_COLOR};
-    padding: 4px 7px;
+    border-bottom: 2px solid {c["accent"]};
+    padding: 5px 8px;
     font-weight: 600;
 }}
 
 /* --- labels ---
    Point sizes per role are applied by apply_role_fonts() because the font
    database cannot be queried while this module is imported. */
-QLabel {{ background: transparent; color: {TEXT_COLOR}; }}
-QLabel[role="title"] {{ font-weight: bold; color: {TEXT_COLOR}; }}
-QLabel[role="subtitle"] {{ color: {TEXT_MUTED_COLOR}; font-weight: 600; }}
-QLabel[role="hint"] {{ color: {TEXT_MUTED_COLOR}; }}
-QLabel[role="error"] {{ color: {TEXT_COLOR}; font-weight: 600; }}
-QLabel[role="statValue"] {{ font-weight: bold; color: {TEXT_COLOR}; }}
-QLabel[role="statLabel"] {{ color: {TEXT_MUTED_COLOR}; }}
+QLabel {{ background: transparent; color: {c["text"]}; }}
+QLabel[role="title"] {{ font-weight: bold; color: {c["text"]}; }}
+QLabel[role="subtitle"] {{ color: {c["text_muted"]}; font-weight: 600; }}
+QLabel[role="hint"] {{ color: {c["text_muted"]}; }}
+QLabel[role="error"] {{ color: {c["text"]}; font-weight: 600; }}
+QLabel[role="statValue"] {{ font-weight: bold; color: {c["text"]}; }}
+QLabel[role="statLabel"] {{ color: {c["text_muted"]}; }}
 QLabel[role="badge"] {{
-    background: {SURFACE_ALT_COLOR}; color: {TEXT_COLOR};
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 3px; padding: 1px 6px;
+    background: {c["surface_alt"]}; color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 5px; padding: 2px 8px;
 }}
 
 /* --- status / progress --- */
 QStatusBar {{
-    background: {SURFACE_COLOR};
-    color: {TEXT_MUTED_COLOR};
-    border-top: 1px solid {BORDER_COLOR};
+    background: {c["surface"]};
+    color: {c["text_muted"]};
+    border-top: 1px solid {c["border"]};
 }}
 QStatusBar::item {{ border: none; }}
 QProgressBar {{
-    border: 1px solid {BORDER_COLOR};
-    border-radius: 4px;
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
+    border: 1px solid {c["border"]};
+    border-radius: 6px;
+    background: {c["bg"]};
+    color: {c["text"]};
     text-align: center;
     font-weight: 600;
 }}
 QProgressBar::chunk {{
-    background: {TEXT_COLOR}; border-radius: 3px;
+    background: {c["accent"]}; border-radius: 4px;
 }}
 
 /* --- misc --- */
-QCheckBox, QRadioButton {{ color: {TEXT_COLOR}; background: transparent; }}
+QCheckBox, QRadioButton {{ color: {c["text"]}; background: transparent; }}
 QCheckBox::indicator, QRadioButton::indicator {{ width: 13px; height: 13px; }}
 QMenu {{
-    background: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
-    border: 1px solid {BORDER_STRONG_COLOR};
-    border-radius: 4px;
+    background: {c["bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border_strong"]};
+    border-radius: 6px;
     padding: 4px;
 }}
-QMenu::item {{ padding: 4px 18px; border-radius: 3px; }}
-QMenu::item:selected {{ background: {SELECTION_COLOR}; color: {TEXT_COLOR}; }}
-QMenu::separator {{ height: 1px; background: {BORDER_COLOR}; margin: 3px 6px; }}
-QScrollBar:vertical {{ background: transparent; width: 9px; margin: 2px; }}
+QMenu::item {{ padding: 5px 18px; border-radius: 4px; }}
+QMenu::item:selected {{ background: {c["selection"]}; color: {c["text"]}; }}
+QMenu::separator {{ height: 1px; background: {c["border"]}; margin: 3px 6px; }}
+QScrollBar:vertical {{ background: transparent; width: 7px; margin: 2px; }}
 QScrollBar::handle:vertical {{
-    background: {BORDER_STRONG_COLOR}; border-radius: 4px; min-height: 24px;
+    background: {c["border_strong"]}; border-radius: 3px; min-height: 24px;
 }}
-QScrollBar::handle:vertical:hover {{ background: {TEXT_MUTED_COLOR}; }}
-QScrollBar:horizontal {{ background: transparent; height: 9px; margin: 2px; }}
+QScrollBar::handle:vertical:hover {{ background: {c["text_muted"]}; }}
+QScrollBar:horizontal {{ background: transparent; height: 7px; margin: 2px; }}
 QScrollBar::handle:horizontal {{
-    background: {BORDER_STRONG_COLOR}; border-radius: 4px; min-width: 24px;
+    background: {c["border_strong"]}; border-radius: 3px; min-width: 24px;
 }}
-QScrollBar::handle:horizontal:hover {{ background: {TEXT_MUTED_COLOR}; }}
+QScrollBar::handle:horizontal:hover {{ background: {c["text_muted"]}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QToolTip {{
-    background: {TEXT_COLOR}; color: {TEXT_ON_DARK_COLOR};
-    border: none; border-radius: 3px; padding: 4px 7px;
+    background: {c["accent"]}; color: {c["text_on_accent"]};
+    border: none; border-radius: 4px; padding: 4px 8px;
 }}
-QSplitter::handle {{ background: {BORDER_COLOR}; }}
-QSplitter::handle:horizontal {{ width: 3px; }}
-QSplitter::handle:vertical {{ height: 3px; }}
+QSplitter::handle {{ background: {c["border"]}; }}
+QSplitter::handle:horizontal {{ width: 2px; }}
+QSplitter::handle:vertical {{ height: 2px; }}
 """
+
+
+STYLE_SHEET = build_style_sheet(theme_colors(THEME_LIGHT))
+DARK_STYLE_SHEET = build_style_sheet(theme_colors(THEME_DARK))
 
 
 def apply_role_fonts(root: QWidget) -> None:
@@ -674,63 +841,68 @@ def apply_role_fonts(root: QWidget) -> None:
     chosen = {title_style(), body_style()}
     uses_user_style = not all(style.is_default() for style in chosen)
 
+    stack = _resolve_font_stack()
+    stack_tuple = tuple(stack)
     for widget in root.findChildren(QWidget):
         role = widget.property("role")
         if role == "writing":
             size, bold = WRITING_FONT_SIZE, False
+            if uses_user_style:
+                widget.setFont(body_style().font(size, bold))
+            else:
+                widget.setFont(build_font(size, bold))
         elif role in ROLE_SIZES:
             size, bold = ROLE_SIZES[role], role != "subtitle"
+            if uses_user_style and role == "heading":
+                widget.setFont(title_style().font(size, bold))
+            else:
+                widget.setFont(build_font(size, bold))
         else:
-            continue
-        if uses_user_style and role in ("writing", "heading"):
-            style = body_style() if role == "writing" else title_style()
-            widget.setFont(style.font(size, bold))
-        else:
-            widget.setFont(build_font(size, bold))
-
-    stack = _resolve_font_stack()
-    for widget in root.findChildren(QWidget):
-        if widget.property("role") in ROLE_SIZES or widget.property("role") == "writing":
-            continue
-        font = widget.font()
-        if tuple(font.families()) == tuple(stack):
-            continue
-        font.setFamilies(stack)
-        widget.setFont(font)
+            font = widget.font()
+            if tuple(font.families()) != stack_tuple:
+                font.setFamilies(stack)
+                widget.setFont(font)
     font = root.font()
     font.setFamilies(stack)
     root.setFont(font)
 
 
-def apply_theme(app) -> None:
+def apply_theme(app, theme: str | None = None) -> None:
     apply_locale()
+    if theme is not None:
+        set_current_theme(theme)
+    active = current_theme()
+    c = theme_colors(active)
+
     app.setFont(build_font(BODY_FONT_SIZE))
-    app.setStyleSheet(STYLE_SHEET)
+    app.setStyleSheet(DARK_STYLE_SHEET if active == THEME_DARK else STYLE_SHEET)
 
     palette = app.palette()
     role = QPalette.ColorRole
     disabled = QPalette.ColorGroup.Disabled
-    muted = QColor(TEXT_MUTED_COLOR)
-    white = QColor(BACKGROUND_COLOR)
-    black = QColor(TEXT_COLOR)
-    soft = QColor(SELECTION_COLOR)
+    muted = QColor(c["text_muted"])
+    bg = QColor(c["bg"])
+    fg = QColor(c["text"])
+    soft = QColor(c["selection"])
+    accent = QColor(c["accent"])
+    on_accent = QColor(c["text_on_accent"])
 
-    palette.setColor(role.Window, QColor(SURFACE_COLOR))
-    palette.setColor(role.WindowText, black)
-    palette.setColor(role.Base, white)
-    palette.setColor(role.AlternateBase, QColor(SURFACE_COLOR))
-    palette.setColor(role.Text, black)
-    palette.setColor(role.Button, black)
-    palette.setColor(role.ButtonText, QColor(TEXT_ON_DARK_COLOR))
+    palette.setColor(role.Window, QColor(c["surface"]))
+    palette.setColor(role.WindowText, fg)
+    palette.setColor(role.Base, bg)
+    palette.setColor(role.AlternateBase, QColor(c["surface"]))
+    palette.setColor(role.Text, fg)
+    palette.setColor(role.Button, accent)
+    palette.setColor(role.ButtonText, on_accent)
     palette.setColor(role.Highlight, soft)
-    palette.setColor(role.HighlightedText, black)
-    palette.setColor(role.ToolTipBase, black)
-    palette.setColor(role.ToolTipText, QColor(TEXT_ON_DARK_COLOR))
+    palette.setColor(role.HighlightedText, fg)
+    palette.setColor(role.ToolTipBase, accent)
+    palette.setColor(role.ToolTipText, on_accent)
     palette.setColor(role.PlaceholderText, muted)
     palette.setColor(disabled, role.WindowText, muted)
     palette.setColor(disabled, role.Text, muted)
     palette.setColor(disabled, role.ButtonText, muted)
-    palette.setColor(disabled, role.HighlightedText, black)
+    palette.setColor(disabled, role.HighlightedText, fg)
     app.setPalette(palette)
 
 
@@ -830,6 +1002,7 @@ class ScrollableDialog(QDialog):
         self._fit_timer.timeout.connect(self.fit_to_content)
 
         self._watched = False
+        self._fitted_once = False
 
     # ------------------------------------------------------------------ build
 
@@ -851,46 +1024,27 @@ class ScrollableDialog(QDialog):
             root.addLayout(footer)
 
     def finish_body(self) -> None:
-        """Call once the body is built: relax stretching, then size to content.
-
-        The order matters. Content inside a scroll area must not be Expanding,
-        or the layout hands out leftover space instead of letting the area
-        scroll, which is how the Breakdown table ended up with a few pixels.
-        """
-        self._watch_children()
-        self._relax_stretching()
-        self.fit_to_content()
-        self._fit_timer.start(0)
-
-    def _watch_children(self) -> None:
-        """Route wheel events from the body and everything in it through us.
-
-        Qt would otherwise leave a wheel event over a plain label unhandled and
-        it would travel up the parent chain, with no chance to chain it from a
-        scrolled-to-the-end table. Filtering at the body level makes the rule in
-        eventFilter() apply everywhere, consistently.
-        """
-        if self._watched:
-            return
-        self._watched = True
-        # The dialog itself, for wheels over its background and its scrollbar.
-        self.installEventFilter(self)
-        self._scroll.viewport().installEventFilter(self)
-        self._content.installEventFilter(self)
+        """Single-pass watch + relax stretching, then size to content."""
+        watch = not self._watched
+        if watch:
+            self._watched = True
+            self.installEventFilter(self)
+            self._scroll.viewport().installEventFilter(self)
+            self._content.installEventFilter(self)
         for widget in self._content.findChildren(QWidget):
-            widget.installEventFilter(self)
-            viewport = getattr(widget, "viewport", None)
-            if callable(viewport):
-                viewport().installEventFilter(self)
-
-    def _relax_stretching(self) -> None:
-        for widget in self._content.findChildren(QWidget):
+            if watch:
+                widget.installEventFilter(self)
+                viewport = getattr(widget, "viewport", None)
+                if callable(viewport):
+                    viewport().installEventFilter(self)
             policy = widget.sizePolicy()
             vertical = policy.verticalPolicy()
             if vertical in (QSizePolicy.Expanding, QSizePolicy.MinimumExpanding):
                 policy.setVerticalPolicy(QSizePolicy.Preferred)
                 widget.setSizePolicy(policy)
             widget.updateGeometry()
+        self.fit_to_content()
+        self._fitted_once = True
 
     # ------------------------------------------------------------------ sizing
 
@@ -928,10 +1082,11 @@ class ScrollableDialog(QDialog):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        # Widgets that are not laid out yet can only be measured once they are,
-        # so the size is corrected as the dialog appears.
-        self.fit_to_content()
-        self._fit_timer.start(0)
+        if not self._fitted_once:
+            self.fit_to_content()
+            self._fitted_once = True
+        else:
+            self._fit_timer.start(0)
 
     # ------------------------------------------------------------------- wheel
 
@@ -1296,7 +1451,7 @@ class _StyleControls:
         # A stable order matters: Qt reports families in whatever order the
         # platform has them, and a list that reshuffles between machines is
         # impossible to use.
-        for name in sorted(QFontDatabase.families()):
+        for name in cached_font_families():
             if name and name not in seen:
                 self.family.addItem(name, name)
                 seen.add(name)
@@ -1324,11 +1479,19 @@ class _StyleControls:
 
 
 class SettingsDialog(ScrollableDialog):
-    """Font, size and line spacing for the title field and the body editor."""
+    """Appearance, text styles, auto-lock timeout, Drive settings, and Export."""
 
-    def __init__(self, parent: QWidget | None, settings) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None,
+        settings,
+        on_drive_settings=None,
+        on_export=None,
+    ) -> None:
         super().__init__(parent)
         self.settings = settings
+        self._on_drive_settings = on_drive_settings
+        self._on_export = on_export
         self.setWindowTitle(SETTINGS_WINDOW_TITLE)
         self.setModal(True)
         self.setMinimumWidth(560)
@@ -1362,6 +1525,10 @@ class SettingsDialog(ScrollableDialog):
         intro.setProperty("role", "hint")
         root.addWidget(intro)
 
+        root.addWidget(self._build_theme_group())
+        root.addWidget(self._build_security_group())
+        if self._on_drive_settings is not None or self._on_export is not None:
+            root.addWidget(self._build_data_group())
         root.addWidget(self._build_group("Entry title", self._title))
         root.addWidget(self._build_group("Diary text", self._body))
 
@@ -1392,6 +1559,54 @@ class SettingsDialog(ScrollableDialog):
 
         self._title.connect(self._update_preview)
         self._body.connect(self._update_preview)
+
+    def _build_theme_group(self) -> QWidget:
+        box = QGroupBox("Appearance")
+        form = QFormLayout(box)
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.theme_combo = QComboBox()
+        for key in (THEME_LIGHT, THEME_DARK):
+            self.theme_combo.addItem(THEME_LABELS[key], key)
+        stored_theme = load_theme(self.settings)
+        idx = self.theme_combo.findData(stored_theme)
+        self.theme_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.theme_combo.currentIndexChanged.connect(self._update_preview)
+        form.addRow("Theme", self.theme_combo)
+        return box
+
+    def _build_security_group(self) -> QWidget:
+        box = QGroupBox("Security")
+        form = QFormLayout(box)
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.auto_lock_spin = QSpinBox()
+        self.auto_lock_spin.setRange(MIN_AUTO_LOCK_MINUTES, MAX_AUTO_LOCK_MINUTES)
+        self.auto_lock_spin.setSuffix(" min")
+        self.auto_lock_spin.setSpecialValueText("Off (never)")
+        self.auto_lock_spin.setValue(load_auto_lock_minutes(self.settings))
+        self.auto_lock_spin.setToolTip(
+            "Automatically lock an encrypted diary after this many idle minutes (0 to disable)."
+        )
+        form.addRow("Auto-lock after", self.auto_lock_spin)
+        return box
+
+    def _build_data_group(self) -> QWidget:
+        box = QGroupBox("Data & Sync")
+        row = QHBoxLayout(box)
+        row.setSpacing(8)
+        if self._on_drive_settings is not None:
+            self.drive_settings_btn = QPushButton("Drive Settings...")
+            self.drive_settings_btn.setProperty("flat", "true")
+            self.drive_settings_btn.clicked.connect(self._on_drive_settings)
+            row.addWidget(self.drive_settings_btn)
+        if self._on_export is not None:
+            self.export_data_btn = QPushButton("Export...")
+            self.export_data_btn.setProperty("flat", "true")
+            self.export_data_btn.clicked.connect(self._on_export)
+            row.addWidget(self.export_data_btn)
+        row.addStretch(1)
+        return box
 
     def _build_group(self, caption: str, controls: _StyleControls) -> QWidget:
         box = QGroupBox(caption)
@@ -1443,6 +1658,10 @@ class SettingsDialog(ScrollableDialog):
         self.preview_body.viewport().update()
 
     def reset(self) -> None:
+        idx = self.theme_combo.findData(THEME_LIGHT)
+        self.theme_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        if hasattr(self, "auto_lock_spin"):
+            self.auto_lock_spin.setValue(DEFAULT_AUTO_LOCK_MINUTES)
         self._title.load(TextStyle())
         self._body.load(TextStyle())
         self._update_preview()
@@ -1470,12 +1689,29 @@ class SettingsDialog(ScrollableDialog):
         )
         save_text_styles(self.settings, title, body)
         set_text_styles(title, body)
+        if hasattr(self, "auto_lock_spin"):
+            save_auto_lock_minutes(self.settings, int(self.auto_lock_spin.value()))
+        chosen_theme = self.theme_combo.currentData() or THEME_LIGHT
+        save_theme(self.settings, chosen_theme)
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app, chosen_theme)
         super().accept()
 
 
-def run_settings_dialog(parent: QWidget | None, settings) -> bool:
+def run_settings_dialog(
+    parent: QWidget | None,
+    settings,
+    on_drive_settings=None,
+    on_export=None,
+) -> bool:
     """Show the dialog; True when the user accepted it."""
-    dialog = SettingsDialog(parent, settings)
+    dialog = SettingsDialog(
+        parent,
+        settings,
+        on_drive_settings=on_drive_settings,
+        on_export=on_export,
+    )
     return dialog.exec() == QDialog.Accepted
 
 
@@ -1642,11 +1878,11 @@ class SyncDialog(ScrollableDialog):
     # -------------------------------------------------------------- actions
 
     def refresh_status(self) -> None:
-        entries = self.storage.load_all()
+        entry_count = self.storage.count()
+        words = self.storage.total_words()
         self.local_path_label.setText(f"Location: {self.storage.db_path}")
-        words = sum(e.word_count for e in entries.values())
         self.local_count_label.setText(
-            f"{len(entries):,} entries, {words:,} words"
+            f"{entry_count:,} entries, {words:,} words"
         )
 
         secrets = main.find_client_secrets()
@@ -2179,7 +2415,7 @@ from PySide6.QtWidgets import (
 
 
 IMPORT_WINDOW_TITLE = "Import from Word"
-FILE_FILTER = "Word documents (*.docx *.docm);;All files (*)"
+FILE_FILTER = "Word documents (*.docx);;All files (*)"
 
 #: Rows shown in the preview before it stops growing. A diary has thousands of
 #: entries; the point of the list is to confirm the parse, not to read it.
@@ -2352,6 +2588,7 @@ class ImportWindow(ScrollableDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(26)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(DATE_COLUMN, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(TITLE_COLUMN, QHeaderView.Stretch)
@@ -2395,7 +2632,7 @@ class ImportWindow(ScrollableDialog):
             self.password_edit.setEnabled(False)
             return
         try:
-            encrypted = is_encrypted(path)
+            encrypted = is_encrypted_header(path)
         except WordImportError as exc:
             self.file_ready = False
             self.file_hint.setText(str(exc))
@@ -2505,6 +2742,9 @@ class ImportWindow(ScrollableDialog):
             f"Imported {self.imported} entries from "
             f"{self.plan.source.name if self.plan.source else 'the Word file'}"
         )
+        self.entries.clear()
+        self.plan = None
+        gc.collect()
         QMessageBox.information(
             self, "Import Complete", self.status_message + "."
         )
@@ -2531,7 +2771,6 @@ class ImportWindow(ScrollableDialog):
                 if column == TITLE_COLUMN:
                     item.setToolTip(entry.display_title)
                 self.table.setItem(row, column, item)
-        self.table.resizeRowsToContents()
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
         """Disable everything the user could click while a read is running."""
@@ -2655,16 +2894,24 @@ class ExportThread(QThread):
     exported = Signal(object)  # main.ExportResult
     failed = Signal(str)
 
-    def __init__(self, path: Path, entries, options, parent=None) -> None:
+    def __init__(
+        self, path: Path, entries, options, parent=None, entry_loader=None
+    ) -> None:
         super().__init__(parent)
         self.path = path
         self.entries = entries
         self.options = options
+        self.entry_loader = entry_loader
 
     def run(self) -> None:  # noqa: D102 - QThread entry point
         try:
             self.exported.emit(
-                main.export_diary(self.path, self.entries, self.options)
+                main.export_diary(
+                    self.path,
+                    self.entries,
+                    self.options,
+                    entry_loader=self.entry_loader,
+                )
             )
         except main.ExportError as exc:
             self.failed.emit(str(exc))
@@ -2682,12 +2929,14 @@ class ExportDialog(ScrollableDialog):
         visible_ids=None,
         encrypted: bool = False,
         settings=None,
+        entry_loader=None,
     ) -> None:
         super().__init__(parent)
         self.entries = entries
         self.visible_ids = set(visible_ids or ())
         self.encrypted = encrypted
         self.settings = settings
+        self.entry_loader = entry_loader
         self.result: main.ExportResult | None = None
         self._thread: ExportThread | None = None
         self._auto_path = True
@@ -2835,7 +3084,7 @@ class ExportDialog(ScrollableDialog):
             if name and name not in seen:
                 self.font_combo.addItem(name, name)
                 seen.add(name)
-        for name in sorted(QFontDatabase.families()):
+        for name in cached_font_families():
             if name and name not in seen:
                 self.font_combo.addItem(name, name)
                 seen.add(name)
@@ -3105,7 +3354,9 @@ class ExportDialog(ScrollableDialog):
             return
 
         self._save_preferences(options, path)
-        self._thread = ExportThread(path, self.entries, options, self)
+        self._thread = ExportThread(
+            path, self.entries, options, self, entry_loader=self.entry_loader
+        )
         self._thread.exported.connect(self._on_exported)
         self._thread.failed.connect(self._on_failed)
         self._thread.finished.connect(self._on_thread_done)
@@ -3272,17 +3523,21 @@ __all__ = ["ExportDialog", "ExportThread", "EXPORT_WINDOW_TITLE"]
 # main_window.py
 # --------------------------------------------------------------------------
 
-"""Main application window: toolbar, diary list, editor."""
+"""Main application window: toolbar, calendar + directory sidebar, editor."""
 
 
 import random
 
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QDate, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
+    QColor,
+    QFont,
     QGuiApplication,
     QKeySequence,
+    QPainter,
+    QPen,
     QTextCursor,
 )
 from PySide6.QtWidgets import (
@@ -3296,10 +3551,15 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QPushButton,
+    QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTextEdit,
     QToolBar,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -3309,6 +3569,9 @@ SORT_DATE_DESC = "date_desc"
 SORT_DATE_ASC = "date_asc"
 SORT_WORDS_DESC = "words_desc"
 SORT_WORDS_ASC = "words_asc"
+
+VIEW_TREE = "tree"
+VIEW_LIST = "list"
 
 # Upper bound for the remembered left panel width. Wide enough to be useful on a
 # large monitor, narrow enough that the editor always keeps a usable column.
@@ -3321,6 +3584,311 @@ SORT_LABELS = {
     SORT_WORDS_ASC: "Word count (fewest first)",
 }
 
+WEEKDAY_HEADERS = ("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")
+
+
+class _CalendarGrid(QWidget):
+    """Custom-painted monthly calendar grid with bold + dot entry markers."""
+
+    date_clicked = Signal(QDate)
+    date_double_clicked = Signal(QDate)
+
+    HEADER_HEIGHT = 18
+    ROW_HEIGHT = 23
+    ROWS = 6
+    COLS = 7
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        today = QDate.currentDate()
+        self._year = today.year()
+        self._month = today.month()
+        self._selected_date = today
+        self._entry_dates: set[str] = set()
+        self._hover_index = -1
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(self.HEADER_HEIGHT + self.ROWS * self.ROW_HEIGHT + 4)
+
+    def sizeHint(self) -> QSize:
+        return QSize(230, self.HEADER_HEIGHT + self.ROWS * self.ROW_HEIGHT + 4)
+
+    def set_month(self, year: int, month: int) -> None:
+        if self._year == year and self._month == month:
+            return
+        self._year = year
+        self._month = month
+        self._hover_index = -1
+        self.update()
+
+    def set_selected_date(self, date_val: QDate) -> None:
+        if not date_val.isValid():
+            return
+        self._selected_date = date_val
+        self.update()
+
+    def set_entry_dates(self, dates: set[str]) -> None:
+        if dates == self._entry_dates:
+            return
+        self._entry_dates = set(dates)
+        self.update()
+
+    def _start_date(self) -> QDate:
+        first = QDate(self._year, self._month, 1)
+        # Qt dayOfWeek: Mon=1..Sun=7 -> Sun=0..Sat=6
+        offset = first.dayOfWeek() % 7
+        return first.addDays(-offset)
+
+    def _cell_date(self, index: int) -> QDate:
+        return self._start_date().addDays(index)
+
+    def _index_at(self, pos) -> int:
+        y = pos.y() - self.HEADER_HEIGHT
+        if y < 0 or y >= self.ROWS * self.ROW_HEIGHT:
+            return -1
+        col_w = self.width() / self.COLS
+        if col_w <= 0:
+            return -1
+        col = int(pos.x() // col_w)
+        row = int(y // self.ROW_HEIGHT)
+        if 0 <= col < self.COLS and 0 <= row < self.ROWS:
+            return row * self.COLS + col
+        return -1
+
+    def mouseMoveEvent(self, event) -> None:
+        idx = self._index_at(event.position())
+        if idx != self._hover_index:
+            self._hover_index = idx
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_index != -1:
+            self._hover_index = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            idx = self._index_at(event.position())
+            if idx >= 0:
+                clicked = self._cell_date(idx)
+                self._selected_date = clicked
+                if clicked.year() != self._year or clicked.month() != self._month:
+                    self._year = clicked.year()
+                    self._month = clicked.month()
+                self.update()
+                self.date_clicked.emit(clicked)
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            idx = self._index_at(event.position())
+            if idx >= 0:
+                self.date_double_clicked.emit(self._cell_date(idx))
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: ARG002
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        col_w = self.width() / self.COLS
+        base_font = QFont(self.font())
+        c = theme_colors()
+
+        # Weekday header row
+        header_font = QFont(base_font)
+        header_font.setPointSize(max(7, base_font.pointSize() - 1))
+        header_font.setBold(False)
+        painter.setFont(header_font)
+        painter.setPen(QColor(c["text_muted"]))
+        for col, name in enumerate(WEEKDAY_HEADERS):
+            rect = QRectF(col * col_w, 0, col_w, self.HEADER_HEIGHT)
+            painter.drawText(rect, Qt.AlignCenter, name)
+
+        today = QDate.currentDate()
+        start = self._start_date()
+
+        for idx in range(self.ROWS * self.COLS):
+            row = idx // self.COLS
+            col = idx % self.COLS
+            cell_date = start.addDays(idx)
+            date_str = qdate_to_str(cell_date)
+            in_month = (
+                cell_date.year() == self._year and cell_date.month() == self._month
+            )
+            has_entry = date_str in self._entry_dates
+            is_selected = cell_date == self._selected_date
+            is_today = cell_date == today
+            is_hovered = idx == self._hover_index
+
+            x = col * col_w
+            y = self.HEADER_HEIGHT + row * self.ROW_HEIGHT
+            d = min(col_w - 4.0, self.ROW_HEIGHT - 1.0, 22.0)
+            cx = x + col_w / 2.0
+            cy = y + self.ROW_HEIGHT / 2.0
+            circle_rect = QRectF(cx - d / 2.0, cy - d / 2.0, d, d)
+
+            # Background circle
+            if is_selected:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(c["accent"]))
+                painter.drawEllipse(circle_rect)
+            elif is_hovered:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(c["hover"]))
+                painter.drawEllipse(circle_rect)
+            elif is_today:
+                painter.setPen(QPen(QColor(c["border_strong"]), 1.0))
+                painter.setBrush(QColor(c["surface_alt"]))
+                painter.drawEllipse(circle_rect)
+
+            # Day number (never bold; dot below indicates entries)
+            day_font = QFont(base_font)
+            day_font.setBold(False)
+            painter.setFont(day_font)
+
+            if is_selected:
+                fg = QColor(c["text_on_accent"])
+            elif not in_month:
+                fg = QColor(c["border_strong"])
+            else:
+                fg = QColor(c["text"])
+            painter.setPen(fg)
+
+            text_rect = (
+                circle_rect.adjusted(0, -2.0, 0, -2.0)
+                if has_entry
+                else circle_rect
+            )
+            painter.drawText(text_rect, Qt.AlignCenter, str(cell_date.day()))
+
+            # Dot under the date number for days with entries
+            if has_entry:
+                dot_r = 1.6
+                dot_y = circle_rect.bottom() - 3.6
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(fg)
+                painter.drawEllipse(
+                    QRectF(cx - dot_r, dot_y - dot_r, dot_r * 2.0, dot_r * 2.0)
+                )
+
+
+class DiaryCalendarWidget(QFrame):
+    """Monthly calendar card with navigation and entry indicators."""
+
+    date_selected = Signal(str)
+    date_double_clicked = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "card")
+
+        today = QDate.currentDate()
+        self._year = today.year()
+        self._month = today.month()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 4)
+        layout.setSpacing(3)
+
+        header = QHBoxLayout()
+        header.setSpacing(3)
+
+        self.month_label = QLabel("")
+        self.month_label.setProperty("role", "subtitle")
+        header.addWidget(self.month_label)
+        header.addStretch(1)
+
+        self.prev_btn = QPushButton("<")
+        self.prev_btn.setProperty("role", "iconBtn")
+        self.prev_btn.setToolTip("Previous month")
+        self.prev_btn.setFixedWidth(24)
+        self.prev_btn.clicked.connect(self.prev_month)
+        header.addWidget(self.prev_btn)
+
+        self.today_btn = QPushButton("Today")
+        self.today_btn.setProperty("role", "iconBtn")
+        self.today_btn.setToolTip("Jump to today")
+        self.today_btn.clicked.connect(self.go_today)
+        header.addWidget(self.today_btn)
+
+        self.next_btn = QPushButton(">")
+        self.next_btn.setProperty("role", "iconBtn")
+        self.next_btn.setToolTip("Next month")
+        self.next_btn.setFixedWidth(24)
+        self.next_btn.clicked.connect(self.next_month)
+        header.addWidget(self.next_btn)
+
+        layout.addLayout(header)
+
+        self.grid = _CalendarGrid(self)
+        self.grid.date_clicked.connect(self._on_grid_clicked)
+        self.grid.date_double_clicked.connect(self._on_grid_double_clicked)
+        layout.addWidget(self.grid)
+
+        self._update_header()
+
+    def _update_header(self) -> None:
+        self.month_label.setText(f"{self._year:04d}-{self._month:02d}")
+
+    def prev_month(self) -> None:
+        current = QDate(self._year, self._month, 1).addMonths(-1)
+        self._year = current.year()
+        self._month = current.month()
+        self.grid.set_month(self._year, self._month)
+        self._update_header()
+
+    def next_month(self) -> None:
+        current = QDate(self._year, self._month, 1).addMonths(1)
+        self._year = current.year()
+        self._month = current.month()
+        self.grid.set_month(self._year, self._month)
+        self._update_header()
+
+    def go_today(self) -> None:
+        today = QDate.currentDate()
+        self._year = today.year()
+        self._month = today.month()
+        self.grid.set_month(self._year, self._month)
+        self.grid.set_selected_date(today)
+        self._update_header()
+        self.date_selected.emit(qdate_to_str(today))
+
+    def set_entry_dates(self, dates: set[str]) -> None:
+        self.grid.set_entry_dates(dates)
+
+    def set_selected_date(self, date_str: str) -> None:
+        parsed = str_to_qdate(date_str)
+        if not parsed.isValid():
+            return
+        self._year = parsed.year()
+        self._month = parsed.month()
+        self.grid.set_month(self._year, self._month)
+        self.grid.set_selected_date(parsed)
+        self._update_header()
+
+    def displayed_year_month(self) -> tuple[int, int]:
+        return (self._year, self._month)
+
+    def selected_date_str(self) -> str:
+        return qdate_to_str(self.grid._selected_date)
+
+    def _on_grid_clicked(self, clicked: QDate) -> None:
+        self._year = clicked.year()
+        self._month = clicked.month()
+        self._update_header()
+        self.date_selected.emit(qdate_to_str(clicked))
+
+    def _on_grid_double_clicked(self, clicked: QDate) -> None:
+        self._year = clicked.year()
+        self._month = clicked.month()
+        self._update_header()
+        self.date_double_clicked.emit(qdate_to_str(clicked))
+
 
 class MainWindow(QMainWindow):
     def __init__(self, storage: LocalStorage | None = None) -> None:
@@ -3331,8 +3899,11 @@ class MainWindow(QMainWindow):
         # Read the title and body styles before any widget is built, so
         # apply_role_fonts() below picks them up on the first pass.
         set_text_styles(*load_text_styles(self.settings))
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app, load_theme(self.settings))
 
-        self._entries: dict[str, DiaryEntry] = self.storage.load_all()
+        self._entries: dict[str, DiaryEntry] = self.storage.load_summaries()
         self._current_id: str | None = None
         self._dirty = False
         self._loading = False
@@ -3346,6 +3917,13 @@ class MainWindow(QMainWindow):
         self._baseline: DiaryEntry | None = None
         self._refresh_queued = False
         self._applying_line_height = False
+        self._expanded_groups: set[str] = set()
+        self._tree_initialized = False
+        self._hidden_view_dirty = False
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._refresh_list)
 
         # Expensive UI work is delayed until typing pauses.  Rebuilding the
         # sidebar, recounting a long entry and formatting every text block on
@@ -3367,10 +3945,15 @@ class MainWindow(QMainWindow):
 
         self._sync_thread: SyncThread | None = None
         self._analysis: AnalysisWindow | None = None
+        self._idle_lock_minutes = load_auto_lock_minutes(self.settings)
+        self._idle_lock_timer = QTimer(self)
+        self._idle_lock_timer.setSingleShot(True)
+        self._idle_lock_timer.timeout.connect(self._auto_lock_if_encrypted)
+        self._apply_auto_lock_setting()
 
         self.setWindowTitle(main.APP_TITLE)
-        self.resize(1080, 700)
-        self.setMinimumSize(820, 520)
+        self.resize(1120, 720)
+        self.setMinimumSize(840, 540)
 
         self._build_toolbar()
         self._build_central()
@@ -3384,6 +3967,7 @@ class MainWindow(QMainWindow):
         self.search_edit.setText("")
         self._refresh_list()
         self._open_initial_entry()
+        self._warn_corrupt_entries()
 
     # ------------------------------------------------------------------ setup
 
@@ -3399,13 +3983,6 @@ class MainWindow(QMainWindow):
         self.action_analysis = QAction("Statistics", self)
         self.action_analysis.triggered.connect(self.open_analysis)
         bar.addAction(self.action_analysis)
-
-        self.action_export = QAction("Export...", self)
-        self.action_export.setToolTip(
-            "Write the diary to a Word, PDF or CSV file"
-        )
-        self.action_export.triggered.connect(self.open_export_dialog)
-        bar.addAction(self.action_export)
 
         self.action_random = QAction("Random Entry", self)
         self.action_random.triggered.connect(self.random_entry)
@@ -3435,15 +4012,17 @@ class MainWindow(QMainWindow):
         )
         bar.addAction(self.action_download)
 
-        self.action_sync_settings = QAction("Drive Settings...", self)
-        self.action_sync_settings.triggered.connect(self.open_sync_dialog)
-        bar.addAction(self.action_sync_settings)
-
         bar.addSeparator()
 
         self.action_security = QAction("Encryption...", self)
         self.action_security.triggered.connect(self.open_security_dialog)
         bar.addAction(self.action_security)
+
+        self.action_lock_now = QAction("Lock Now", self)
+        self.action_lock_now.setToolTip("Lock the encrypted diary immediately")
+        self.action_lock_now.triggered.connect(lambda: self._lock_now(prompt_unlock=True))
+        self.action_lock_now.setEnabled(self.storage.is_encrypted and not self.storage.is_locked)
+        bar.addAction(self.action_lock_now)
 
         spacer = QWidget()
         spacer.setSizePolicy(
@@ -3461,14 +4040,14 @@ class MainWindow(QMainWindow):
     def _build_central(self) -> None:
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(3)
+        splitter.setHandleWidth(2)
 
         self.list_panel = self._build_list_panel()
         splitter.addWidget(self.list_panel)
         splitter.addWidget(self._build_editor_panel())
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([270, 810])
+        splitter.setSizes([290, 830])
         self.splitter = splitter
         self.setCentralWidget(splitter)
 
@@ -3476,22 +4055,26 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         panel.setMinimumWidth(210)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(9, 9, 5, 8)
+        layout.setContentsMargins(8, 8, 6, 6)
         layout.setSpacing(6)
 
-        brand = QLabel(main.APP_TITLE)
-        brand.setProperty("role", "title")
-        layout.addWidget(brand)
+        self.calendar = DiaryCalendarWidget(panel)
+        self.calendar.date_selected.connect(self._on_calendar_date_selected)
+        self.calendar.date_double_clicked.connect(
+            self._on_calendar_date_double_clicked
+        )
+        layout.addWidget(self.calendar)
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search title, content or date...")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(self._refresh_list)
+        self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
         layout.addWidget(self.search_edit)
 
         sort_row = QHBoxLayout()
-        sort_row.setSpacing(5)
+        sort_row.setSpacing(6)
         label = QLabel("Sort")
+        label.setProperty("role", "hint")
         sort_row.addWidget(label)
         self.sort_combo = QComboBox()
         for key, text in SORT_LABELS.items():
@@ -3500,13 +4083,53 @@ class MainWindow(QMainWindow):
         sort_row.addWidget(self.sort_combo, 1)
         layout.addLayout(sort_row)
 
+        dir_header = QHBoxLayout()
+        dir_header.setSpacing(4)
+        dir_label = QLabel("Directory")
+        dir_label.setProperty("role", "subtitle")
+        dir_header.addWidget(dir_label)
+        dir_header.addStretch(1)
+
+        self.expand_all_btn = QPushButton("Expand")
+        self.expand_all_btn.setProperty("role", "iconBtn")
+        self.expand_all_btn.setToolTip("Expand or collapse all folders")
+        self.expand_all_btn.clicked.connect(self._toggle_expand_all)
+        dir_header.addWidget(self.expand_all_btn)
+
+        self.view_toggle_btn = QPushButton("List")
+        self.view_toggle_btn.setProperty("role", "iconBtn")
+        self.view_toggle_btn.setToolTip(
+            "Switch between Directory tree and flat List view"
+        )
+        self.view_toggle_btn.clicked.connect(self._toggle_directory_view)
+        dir_header.addWidget(self.view_toggle_btn)
+
+        layout.addLayout(dir_header)
+
+        self.dir_stack = QStackedWidget()
+
+        self.tree_widget = QTreeWidget()
+        self.tree_widget.setHeaderHidden(True)
+        self.tree_widget.setIndentation(9)
+        self.tree_widget.setAnimated(True)
+        self.tree_widget.setUniformRowHeights(True)
+        self.tree_widget.currentItemChanged.connect(
+            self._on_tree_selection_changed
+        )
+        self.tree_widget.itemDoubleClicked.connect(self._on_tree_double_clicked)
+        self.tree_widget.itemExpanded.connect(self._on_tree_item_expanded)
+        self.tree_widget.itemCollapsed.connect(self._on_tree_item_collapsed)
+        self.dir_stack.addWidget(self.tree_widget)
+
         self.list_widget = QListWidget()
         self.list_widget.setUniformItemSizes(True)
         self.list_widget.currentItemChanged.connect(self._on_selection_changed)
         self.list_widget.itemDoubleClicked.connect(
             lambda _item: self.focus_editor()
         )
-        layout.addWidget(self.list_widget, 1)
+        self.dir_stack.addWidget(self.list_widget)
+
+        layout.addWidget(self.dir_stack, 1)
 
         self.count_label = QLabel("")
         self.count_label.setProperty("role", "statLabel")
@@ -3517,22 +4140,26 @@ class MainWindow(QMainWindow):
     def _build_editor_panel(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(4, 9, 9, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(8, 10, 12, 8)
+        layout.setSpacing(8)
 
         header = QHBoxLayout()
-        header.setSpacing(6)
+        header.setSpacing(8)
 
-        header.addWidget(QLabel("Date"))
+        date_lbl = QLabel("Date")
+        date_lbl.setProperty("role", "hint")
+        header.addWidget(date_lbl)
 
         self.date_edit = QDateEdit()
         self.date_edit.setDisplayFormat(QT_DATE_FORMAT)
         self.date_edit.setCalendarPopup(True)
-        self.date_edit.setFixedWidth(112)
+        self.date_edit.setFixedWidth(114)
         self.date_edit.dateChanged.connect(self._on_date_edited)
         header.addWidget(self.date_edit)
 
-        header.addWidget(QLabel("Title"))
+        title_lbl = QLabel("Title")
+        title_lbl.setProperty("role", "hint")
+        header.addWidget(title_lbl)
 
         self.title_edit = QLineEdit()
         self.title_edit.setProperty("role", "heading")
@@ -3546,11 +4173,11 @@ class MainWindow(QMainWindow):
         header.addWidget(self.save_button)
 
         self.save_btn = _button("Save", self.save_current)
-        self.save_btn.setFixedWidth(64)
+        self.save_btn.setFixedWidth(68)
         header.addWidget(self.save_btn)
 
         self.delete_btn = _button("Delete", self.delete_current, flat=True)
-        self.delete_btn.setFixedWidth(62)
+        self.delete_btn.setFixedWidth(66)
         self.delete_btn.setProperty("danger", "true")
         header.addWidget(self.delete_btn)
 
@@ -3564,7 +4191,7 @@ class MainWindow(QMainWindow):
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
         line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {BORDER_COLOR}; border: none;")
+        line.setProperty("role", "divider")
         layout.addWidget(line)
 
         self.editor = QTextEdit()
@@ -3616,6 +4243,10 @@ class MainWindow(QMainWindow):
         index = self.sort_combo.findData(sort_mode)
         if index >= 0:
             self.sort_combo.setCurrentIndex(index)
+        view_mode = str(self.settings.value("directory_view", VIEW_TREE) or VIEW_TREE)
+        self.set_directory_view(
+            view_mode if view_mode in (VIEW_TREE, VIEW_LIST) else VIEW_TREE
+        )
         geometry = self.settings.value("geometry")
         if geometry:
             self.restoreGeometry(geometry)
@@ -3656,6 +4287,40 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ list logic
 
+    def set_directory_view(self, mode: str) -> None:
+        is_tree = mode != VIEW_LIST
+        self.dir_stack.setCurrentIndex(0 if is_tree else 1)
+        self.view_toggle_btn.setText("List" if is_tree else "Tree")
+        self.expand_all_btn.setVisible(is_tree)
+        self.settings.setValue("directory_view", VIEW_TREE if is_tree else VIEW_LIST)
+        if self._hidden_view_dirty and hasattr(self, "tree_widget"):
+            self._hidden_view_dirty = False
+            self._refresh_list()
+
+    def _toggle_directory_view(self) -> None:
+        current = VIEW_TREE if self.dir_stack.currentIndex() == 0 else VIEW_LIST
+        self.set_directory_view(VIEW_LIST if current == VIEW_TREE else VIEW_TREE)
+
+    def _toggle_expand_all(self) -> None:
+        any_collapsed = False
+        for i in range(self.tree_widget.topLevelItemCount()):
+            year_item = self.tree_widget.topLevelItem(i)
+            if not year_item.isExpanded():
+                any_collapsed = True
+                break
+            for j in range(year_item.childCount()):
+                if not year_item.child(j).isExpanded():
+                    any_collapsed = True
+                    break
+            if any_collapsed:
+                break
+        if any_collapsed:
+            self.tree_widget.expandAll()
+            self.expand_all_btn.setText("Collapse")
+        else:
+            self.tree_widget.collapseAll()
+            self.expand_all_btn.setText("Expand")
+
     def _visible_entries(self) -> list[DiaryEntry]:
         needle = self.search_edit.text().strip()
         entries = [
@@ -3675,22 +4340,47 @@ class MainWindow(QMainWindow):
     def _refresh_list(self) -> None:
         previous = self._current_id
         self._loading = True
-        self.list_widget.clear()
-        for entry in self._visible_entries():
-            item = QListWidgetItem(entry.list_text)
-            item.setData(Qt.UserRole, entry.id)
-            # Keep startup cheap: calculating word_count scans every full
-            # diary body. The count is still shown for the open entry.
-            preview = entry.body.strip().replace("\n", " ")[:60]
-            item.setToolTip(
-                entry.list_text + (f"\n{preview}..." if preview else "")
-            )
-            self.list_widget.addItem(item)
-            if entry.id == previous:
-                self.list_widget.setCurrentItem(item)
+        is_tree = self.dir_stack.currentIndex() == 0
+
+        self.calendar.set_entry_dates(
+            {e.date for e in self._entries.values() if e.date}
+        )
+
+        visible = self._visible_entries()
+        if is_tree:
+            self.tree_widget.setUpdatesEnabled(False)
+            self.tree_widget.blockSignals(True)
+            try:
+                self._rebuild_tree(visible, previous)
+            finally:
+                self.tree_widget.blockSignals(False)
+                self.tree_widget.setUpdatesEnabled(True)
+            self._hidden_view_dirty = True
+        else:
+            self.list_widget.setUpdatesEnabled(False)
+            self.list_widget.blockSignals(True)
+            try:
+                self.list_widget.clear()
+                for entry in visible:
+                    item = QListWidgetItem(entry.list_text)
+                    item.setData(Qt.UserRole, entry.id)
+                    if entry.body_loaded and entry.body:
+                        preview = entry.body.strip().replace("\n", " ")[:60]
+                        item.setToolTip(
+                            entry.list_text + (f"\n{preview}..." if preview else "")
+                        )
+                    else:
+                        item.setToolTip(entry.list_text)
+                    self.list_widget.addItem(item)
+                    if entry.id == previous:
+                        self.list_widget.setCurrentItem(item)
+            finally:
+                self.list_widget.blockSignals(False)
+                self.list_widget.setUpdatesEnabled(True)
+            self._hidden_view_dirty = True
 
         total = len(self._entries)
-        shown = self.list_widget.count()
+        shown = len(visible)
         needle = self.search_edit.text().strip()
         if needle:
             self.count_label.setText(
@@ -3702,6 +4392,158 @@ class MainWindow(QMainWindow):
                 f"{'entry' if total == 1 else 'entries'}"
             )
         self._loading = False
+
+    def _rebuild_tree(
+        self, visible: list[DiaryEntry], previous_id: str | None
+    ) -> None:
+        self.tree_widget.clear()
+        if not visible:
+            return
+
+        mode = self.sort_combo.currentData() or SORT_DATE_DESC
+        ascending = mode == SORT_DATE_ASC
+        needle = self.search_edit.text().strip()
+
+        by_year: dict[str, dict[str, list[DiaryEntry]]] = {}
+        for entry in visible:
+            year = entry.date[:4] if len(entry.date) >= 4 and entry.date[:4].isdigit() else "Other"
+            month = entry.date[:7] if len(entry.date) >= 7 else year
+            by_year.setdefault(year, {}).setdefault(month, []).append(entry)
+
+        year_keys = sorted(by_year.keys(), reverse=not ascending)
+        if not self._tree_initialized and year_keys:
+            first_year = year_keys[0]
+            first_month = sorted(by_year[first_year].keys(), reverse=not ascending)[0]
+            self._expanded_groups.add(first_year)
+            self._expanded_groups.add(first_month)
+            self._tree_initialized = True
+
+        selected_item: QTreeWidgetItem | None = None
+        for year in year_keys:
+            months = by_year[year]
+            year_count = sum(len(items) for items in months.values())
+            year_item = QTreeWidgetItem([f"{year}  ({year_count})"])
+            year_item.setData(0, Qt.UserRole + 1, year)
+            year_font = QFont(self.tree_widget.font())
+            year_font.setBold(True)
+            year_item.setFont(0, year_font)
+            self.tree_widget.addTopLevelItem(year_item)
+
+            expand_year = bool(needle) or (year in self._expanded_groups)
+
+            for month in sorted(months.keys(), reverse=not ascending):
+                month_entries = months[month]
+                month_item = QTreeWidgetItem(
+                    [f"{month}  ({len(month_entries)})"]
+                )
+                month_item.setData(0, Qt.UserRole + 1, month)
+                year_item.addChild(month_item)
+                expand_month = bool(needle) or (month in self._expanded_groups)
+
+                for entry in month_entries:
+                    entry_item = QTreeWidgetItem(
+                        [f"{entry.date}  {entry.display_title}"]
+                    )
+                    entry_item.setData(0, Qt.UserRole, entry.id)
+                    preview = entry.body.strip().replace("\n", " ")[:60]
+                    entry_item.setToolTip(
+                        0,
+                        entry.list_text + (f"\n{preview}..." if preview else ""),
+                    )
+                    month_item.addChild(entry_item)
+                    if entry.id == previous_id:
+                        selected_item = entry_item
+                        expand_year = True
+                        expand_month = True
+                        self._expanded_groups.add(year)
+                        self._expanded_groups.add(month)
+
+                month_item.setExpanded(expand_month)
+            year_item.setExpanded(expand_year)
+
+        if selected_item is not None:
+            self.tree_widget.setCurrentItem(selected_item)
+
+    def _on_tree_item_expanded(self, item: QTreeWidgetItem) -> None:
+        key = item.data(0, Qt.UserRole + 1)
+        if key:
+            self._expanded_groups.add(str(key))
+
+    def _on_tree_item_collapsed(self, item: QTreeWidgetItem) -> None:
+        key = item.data(0, Qt.UserRole + 1)
+        if key:
+            self._expanded_groups.discard(str(key))
+
+    def _on_tree_selection_changed(self, current, _previous) -> None:
+        if self._loading or current is None:
+            return
+        entry_id = current.data(0, Qt.UserRole)
+        if not entry_id or entry_id == self._current_id:
+            return
+        if not self._confirm_discard():
+            self._loading = True
+            if self._current_id is None:
+                self.tree_widget.setCurrentItem(None)
+                self.list_widget.setCurrentItem(None)
+            else:
+                self._select_item(self._current_id)
+            self._loading = False
+            return
+        self._load_entry(entry_id)
+        self._loading = True
+        self._select_list_only(entry_id)
+        self._loading = False
+
+    def _on_tree_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        if item is not None and item.data(0, Qt.UserRole):
+            self.focus_editor()
+
+    def _on_calendar_date_selected(self, date_str: str) -> None:
+        matches = [
+            e for e in self._visible_entries() if e.date == date_str
+        ]
+        if not matches:
+            all_matches = sorted(
+                (e for e in self._entries.values() if e.date == date_str),
+                key=lambda e: e.created_at,
+            )
+            if not all_matches:
+                self._set_status(
+                    f"No entries on {date_str} (double-click date to create one)"
+                )
+                return
+            if self.search_edit.text().strip():
+                self.search_edit.clear()
+            matches = all_matches
+
+        target = matches[0]
+        if target.id == self._current_id:
+            return
+        if not self._confirm_discard():
+            current = self._current_entry()
+            if current is not None:
+                self.calendar.set_selected_date(current.date)
+            return
+        self._load_entry(target.id)
+        self._select_item(target.id)
+        self._set_status(f"Selected {target.list_text}")
+
+    def _on_calendar_date_double_clicked(self, date_str: str) -> None:
+        matches = [e for e in self._entries.values() if e.date == date_str]
+        if matches:
+            self._on_calendar_date_selected(date_str)
+            self.focus_editor()
+            return
+        if not self._confirm_discard():
+            return
+        entry = DiaryEntry(date=date_str)
+        self._entries[entry.id] = entry
+        self._refresh_list()
+        self._load_entry(entry.id)
+        self._select_item(entry.id)
+        self._mark_dirty()
+        self.title_edit.setFocus()
+        self._set_status(f"New entry: {date_str} (save it when you are done)")
 
     def _on_sort_changed(self) -> None:
         self.settings.setValue("sort", self.sort_combo.currentData())
@@ -3717,20 +4559,46 @@ class MainWindow(QMainWindow):
             self._loading = True
             if self._current_id is None:
                 self.list_widget.setCurrentItem(None)
+                self.tree_widget.setCurrentItem(None)
             else:
                 self._select_item(self._current_id)
             self._loading = False
             return
         self._load_entry(entry_id)
+        self._loading = True
+        self._select_tree_only(entry_id)
+        self._loading = False
 
-    def _select_item(self, entry_id: str | None) -> None:
-        if not entry_id:
-            return
+    def _select_list_only(self, entry_id: str) -> None:
         for row in range(self.list_widget.count()):
             item = self.list_widget.item(row)
             if item.data(Qt.UserRole) == entry_id:
                 self.list_widget.setCurrentItem(item)
                 return
+
+    def _select_tree_only(self, entry_id: str) -> None:
+        for i in range(self.tree_widget.topLevelItemCount()):
+            year_item = self.tree_widget.topLevelItem(i)
+            for j in range(year_item.childCount()):
+                month_item = year_item.child(j)
+                for k in range(month_item.childCount()):
+                    entry_item = month_item.child(k)
+                    if entry_item.data(0, Qt.UserRole) == entry_id:
+                        year_item.setExpanded(True)
+                        month_item.setExpanded(True)
+                        self.tree_widget.setCurrentItem(entry_item)
+                        return
+
+    def _select_item(self, entry_id: str | None) -> None:
+        if not entry_id:
+            return
+        was_loading = self._loading
+        self._loading = True
+        try:
+            self._select_list_only(entry_id)
+            self._select_tree_only(entry_id)
+        finally:
+            self._loading = was_loading
 
     # ----------------------------------------------------------- entry logic
 
@@ -3752,47 +4620,92 @@ class MainWindow(QMainWindow):
         self._saved_date = entry.date
 
     def _set_editor_text(self, text: str) -> None:
-        """Replace the body without upsetting Qt's cursor bookkeeping.
-
-        QPlainTextEdit leaves the cursor at the end of the new text, so it has
-        to be walked back to the start. Doing that by hand with
-        QTextCursor.movePosition()/setTextCursor() is what produced
-        "QTextCursor::setPosition: Position 'N' out of range": while a Chinese
-        IME is mid-composition the input context still points at an offset in
-        the old document, and swapping the text underneath it leaves that offset
-        pointing past the end. Clearing any live composition first, then using
-        the widget-level moveCursor(), keeps the cursor inside the document.
-
-        The body is a QTextEdit rather than a QPlainTextEdit because this Qt
-        build honours a per-block line height on QTextEdit and silently ignores
-        it on QPlainTextEdit, which would make the line-spacing setting in
-        Settings do nothing. Rich text stays off, so the entry is still plain
-        text all the way to the database.
-        """
+        """Replace the body without upsetting Qt's cursor bookkeeping."""
         input_method = QGuiApplication.inputMethod()
         if input_method is not None and input_method.isVisible():
             input_method.reset()
         self.editor.setPlainText(text)
         self.editor.moveCursor(QTextCursor.MoveOperation.Start)
-        # setPlainText strips every block format, so the line height has to be
-        # put back or a loaded entry would show at single spacing.
         self._apply_body_line_height()
 
-    def _load_entry(self, entry_id: str) -> None:
-        entry = self._entries.get(entry_id)
-        if entry is None:
+    def _evict_plaintext_body(self, entry_id: str | None) -> None:
+        """Drop decrypted body from memory once the user leaves an entry."""
+        if not entry_id:
             return
+        prev = self._entries.get(entry_id)
+        if prev is not None and prev.body_loaded:
+            prev.cached_word_count = count_words(prev.body)
+            prev.body = ""
+            prev.body_loaded = False
+
+    def _apply_auto_lock_setting(self) -> None:
+        self._idle_lock_minutes = load_auto_lock_minutes(self.settings)
+        if self._idle_lock_minutes <= 0:
+            self._idle_lock_timer.stop()
+            return
+        self._idle_lock_timer.setInterval(self._idle_lock_minutes * 60 * 1000)
+        if self.storage.is_encrypted and not self.storage.is_locked:
+            self._idle_lock_timer.start()
+        else:
+            self._idle_lock_timer.stop()
+
+    def _reset_idle_timer(self) -> None:
+        if (
+            self._idle_lock_minutes > 0
+            and self.storage.is_encrypted
+            and not self.storage.is_locked
+        ):
+            self._idle_lock_timer.start()
+        else:
+            self._idle_lock_timer.stop()
+
+    def _warn_corrupt_entries(self) -> None:
+        skipped = getattr(self.storage, "skipped_corrupt_ids", None) or []
+        if skipped:
+            msg = (
+                f"{len(skipped)} entr{'y' if len(skipped) == 1 else 'ies'} could "
+                "not be decrypted and may be corrupted or tampered with."
+            )
+            self._set_status(msg)
+            QMessageBox.warning(self, "Data Integrity Warning", msg)
+
+    def _load_entry(self, entry_id: str) -> None:
+        summary = self._entries.get(entry_id)
+        if summary is None:
+            return
+        previous_id = self._current_id
+        if previous_id and previous_id != entry_id:
+            self._evict_plaintext_body(previous_id)
+        if not summary.body_loaded:
+            try:
+                loaded = self.storage.load_entry(entry_id)
+            except NotEncryptedError:
+                QMessageBox.warning(
+                    self,
+                    "Data Integrity Warning",
+                    "This entry could not be decrypted. It may be corrupted or tampered with.",
+                )
+                return
+            if loaded is not None:
+                self._entries[entry_id] = loaded
+                entry = loaded
+            else:
+                entry = summary
+        else:
+            entry = summary
         self._current_id = entry_id
         self._loading = True
         self.date_edit.setDate(str_to_qdate(entry.date))
         self.title_edit.setText(entry.title)
         self._set_editor_text(entry.body)
+        self.calendar.set_selected_date(entry.date)
         self._loading = False
         self._snapshot_baseline(entry)
         self._dirty = False
         self.save_button.setVisible(False)
         self._update_footer()
         self.settings.setValue("current_entry", entry_id)
+        self._reset_idle_timer()
 
     def _current_entry(self) -> DiaryEntry | None:
         return self._entries.get(self._current_id) if self._current_id else None
@@ -3804,6 +4717,7 @@ class MainWindow(QMainWindow):
         if entry is None:
             return
         entry.date = qdate_to_str(self.date_edit.date())
+        self.calendar.set_selected_date(entry.date)
         self._mark_dirty(refresh_list=True)
 
     def _on_title_edited(self) -> None:
@@ -3816,10 +4730,6 @@ class MainWindow(QMainWindow):
         self._mark_dirty(refresh_list=True)
 
     def _on_body_changed(self) -> None:
-        # Never walk and reformat the whole document synchronously while a key
-        # is being handled.  QTextEdit normally carries the current block format
-        # into newly typed paragraphs; the delayed pass also fixes pasted text
-        # after the writer has paused.
         if self._applying_line_height:
             return
         if not self._composing():
@@ -3830,8 +4740,10 @@ class MainWindow(QMainWindow):
         if entry is None:
             return
         entry.body = self.editor.toPlainText()
+        entry.body_loaded = True
         self._mark_dirty(refresh_list=False, update_footer=False)
         self._word_count_timer.start()
+        self._reset_idle_timer()
 
     @staticmethod
     def _composing() -> bool:
@@ -3839,8 +4751,6 @@ class MainWindow(QMainWindow):
         return input_method is not None and input_method.isVisible()
 
     def _apply_body_line_height(self) -> None:
-        # Setting a block format makes the editor emit textChanged again, so the
-        # guard keeps that second round from walking the document for ever.
         if self._applying_line_height:
             return
         self._applying_line_height = True
@@ -3865,8 +4775,6 @@ class MainWindow(QMainWindow):
         self._dirty = changed
         self.save_button.setVisible(changed)
         if changed and refresh_list:
-            # Date/title can affect the visible row and sort order. Body edits
-            # cannot, so they deliberately avoid rebuilding the whole sidebar.
             self._update_current_row()
             self._queue_refresh()
         if update_footer:
@@ -3879,16 +4787,17 @@ class MainWindow(QMainWindow):
         item = self.list_widget.currentItem()
         if item is not None and item.data(Qt.UserRole) == entry.id:
             item.setText(entry.list_text)
+        tree_item = self.tree_widget.currentItem()
+        if tree_item is not None and tree_item.data(0, Qt.UserRole) == entry.id:
+            tree_item.setText(0, f"{entry.date}  {entry.display_title}")
 
     def _queue_refresh(self) -> None:
         self._refresh_queued = True
-        # start() restarts a single-shot timer, providing a real debounce.
         self._list_refresh_timer.start()
 
     def _run_queued_refresh(self) -> None:
         self._refresh_queued = False
         self._refresh_list()
-
     def save_current(self) -> bool:
         entry = self._current_entry()
         if entry is None:
@@ -3899,13 +4808,19 @@ class MainWindow(QMainWindow):
             self._drop_unsaved_entry(entry.id)
             self._set_status("Discarded an empty entry")
             return False
+        date_changed = entry.date != self._saved_date
         entry.updated_at = now_iso()
+        entry.cached_word_count = count_words(entry.body)
         self.storage.save(entry)
         self._snapshot_baseline(entry)
         self._dirty = False
         self.save_button.setVisible(False)
-        self._refresh_list()
-        self._select_item(entry.id)
+        if date_changed:
+            self._refresh_list()
+            self._select_item(entry.id)
+        else:
+            self._update_current_row()
+            self._hidden_view_dirty = True
         self._update_footer()
         self._set_status(
             f'Saved "{entry.display_title}" '
@@ -4149,12 +5064,41 @@ class MainWindow(QMainWindow):
         self._reload_after_encryption_change()
         self._set_status("Encryption removed, entries are plain text again")
 
+    def _auto_lock_if_encrypted(self) -> None:
+        if self._syncing or not self.storage.is_encrypted or self.storage.is_locked:
+            return
+        self._lock_now(prompt_unlock=False)
+
+    def _lock_now(self, prompt_unlock: bool = True) -> None:
+        if not self.storage.is_encrypted:
+            return
+        if self._dirty:
+            self.save_current()
+        self._idle_lock_timer.stop()
+        self.storage.lock()
+        self._entries.clear()
+        self._clear_editor()
+        self._refresh_list()
+        if hasattr(self, "action_lock_now"):
+            self.action_lock_now.setEnabled(False)
+        gc.collect()
+        self._set_status("Diary locked")
+        if prompt_unlock and unlock_storage(self.storage, self):
+            self._reload_after_encryption_change()
+            self._reset_idle_timer()
+
     def _reload_after_encryption_change(self) -> None:
-        self._entries = self.storage.load_all()
+        self._entries = self.storage.load_summaries()
         self._refresh_list()
         if self._current_id in self._entries:
             self._load_entry(self._current_id)
             self._select_item(self._current_id)
+        if hasattr(self, "action_lock_now"):
+            self.action_lock_now.setEnabled(
+                self.storage.is_encrypted and not self.storage.is_locked
+            )
+        self._warn_corrupt_entries()
+        self._reset_idle_timer()
 
     def _show_encryption_info(self) -> None:
         QMessageBox.information(
@@ -4171,8 +5115,19 @@ class MainWindow(QMainWindow):
     def open_analysis(self) -> None:
         if self._dirty:
             self.save_current()
+        if self._analysis is not None:
+            self._analysis.raise_()
+            self._analysis.activateWindow()
+            self._analysis.refresh()
+            return
         self._analysis = AnalysisWindow(self, lambda: list(self._entries.values()))
+        self._analysis.setAttribute(Qt.WA_DeleteOnClose, True)
+        self._analysis.destroyed.connect(self._on_analysis_closed)
         self._analysis.show()
+
+    def _on_analysis_closed(self) -> None:
+        self._analysis = None
+        gc.collect()
 
     # ---------------------------------------------------------------- export
 
@@ -4207,12 +5162,23 @@ class MainWindow(QMainWindow):
                 self._revert_unsaved()
 
         visible_ids = {entry.id for entry in self._visible_entries()}
+        dirty_snapshot = None
+        current_entry = self._current_entry()
+        if current_entry is not None and current_entry.body_loaded and self._dirty:
+            dirty_snapshot = current_entry.clone()
+
+        def _load_one(entry_id: str):
+            if dirty_snapshot is not None and entry_id == dirty_snapshot.id:
+                return dirty_snapshot
+            return self.storage.load_entry(entry_id)
+
         dialog = ExportDialog(
             self,
             self._entries,
             visible_ids,
             encrypted=self.storage.is_encrypted,
             settings=self.settings,
+            entry_loader=_load_one,
         )
         dialog.exec()
         if dialog.result is not None:
@@ -4224,9 +5190,16 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------- settings
 
     def open_settings_dialog(self) -> None:
-        """Edit the title and body styles, then apply them if accepted."""
-        if run_settings_dialog(self, self.settings):
+        """Edit appearance, auto-lock, Drive settings, Export, and text styles."""
+        if run_settings_dialog(
+            self,
+            self.settings,
+            on_drive_settings=self.open_sync_dialog,
+            on_export=self.open_export_dialog,
+        ):
             self.apply_text_styles()
+            self._apply_auto_lock_setting()
+            self.calendar.grid.update()
 
     def apply_text_styles(self) -> None:
         """Push the current styles onto the title field and the body editor.
@@ -4293,8 +5266,25 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.Yes
 
     def _set_transfer_enabled(self, enabled: bool) -> None:
-        self.action_upload.setEnabled(enabled)
-        self.action_download.setEnabled(enabled)
+        for widget in (
+            self.action_upload,
+            self.action_download,
+            self.action_new,
+            self.action_security,
+            self.action_settings,
+            self.save_btn,
+            self.delete_btn,
+            self.date_edit,
+            self.title_edit,
+            self.tree_widget,
+            self.list_widget,
+            self.calendar,
+        ):
+            widget.setEnabled(enabled)
+        self.action_lock_now.setEnabled(
+            enabled and self.storage.is_encrypted and not self.storage.is_locked
+        )
+        self.editor.setReadOnly(not enabled)
 
     def _on_sync_done(self, report) -> None:
         # The database file itself has been replaced by the cloud copy, so
@@ -4303,14 +5293,14 @@ class MainWindow(QMainWindow):
         # straight away, with no restart.
         opened = self._open_downloaded_diary(report)
         current = self._current_id
-        self._entries = self.storage.load_all()
+        self._entries = self.storage.load_summaries()
         self._refresh_list()
         if current and current in self._entries:
             self._load_entry(current)
             self._select_item(current)
         elif current:
-            # The entry that was open is not in the diary any more.
             self._clear_editor()
+        self._warn_corrupt_entries()
         if not opened:
             self._set_status(
                 f"{report.summary()} - the diary stays locked until its password "
@@ -4367,11 +5357,18 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ life cycle
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._sync_thread and self._sync_thread.isRunning():
+            if not self._sync_thread.wait(3000):
+                QMessageBox.information(
+                    self,
+                    "Sync in Progress",
+                    "Please wait for the Google Drive transfer to finish before closing.",
+                )
+                event.ignore()
+                return
         if not self._confirm_discard():
             event.ignore()
             return
-        if self._sync_thread and self._sync_thread.isRunning():
-            self._sync_thread.wait(3000)
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.saveState())
         self._save_sidebar_width()
@@ -4396,5 +5393,4 @@ def _button(text: str, slot, flat: bool = False):
     return button
 
 
-__all__ = ["MainWindow"]
-
+__all__ = ["MainWindow", "DiaryCalendarWidget", "VIEW_TREE", "VIEW_LIST", "THEME_LIGHT", "THEME_DARK", "DARK_STYLE_SHEET", "load_theme", "save_theme", "current_theme"]

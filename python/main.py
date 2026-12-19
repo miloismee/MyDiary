@@ -25,11 +25,8 @@ import threading
 import uuid
 import webbrowser
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMessageBox
-from cryptography.fernet import Fernet, InvalidToken
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+import gc
+import zipfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -100,7 +97,6 @@ def find_client_secrets() -> Path | None:
     candidates = [
         APP_DIR / CREDENTIALS_HINT,
         DEFAULT_DATA_DIR / CREDENTIALS_HINT,
-        Path.cwd() / CREDENTIALS_HINT,
     ]
     for path in candidates:
         if path.is_file():
@@ -188,9 +184,13 @@ class DiaryEntry:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
+    cached_word_count: int | None = None
+    body_loaded: bool = True
 
     @property
     def word_count(self) -> int:
+        if not self.body_loaded and self.cached_word_count is not None:
+            return int(self.cached_word_count)
         return count_words(self.body)
 
     @property
@@ -290,9 +290,7 @@ import base64
 import os
 from dataclasses import dataclass
 
-from cryptography.fernet import Fernet, InvalidToken
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+# cryptography primitives are imported lazily in derive_key/seal_value/open_value/_legacy_cipher.
 
 # n=2**15 costs roughly 32 MB and ~0.1 s, which makes brute forcing an
 # offline copy of the database expensive without hurting daily use.
@@ -308,15 +306,18 @@ NONCE_LENGTH = 12
 # GCM authenticates the ciphertext and appends a 16-byte tag.
 TAG_LENGTH = 16
 
-MIN_PASSWORD_LENGTH = 4
+MIN_PASSWORD_LENGTH = 12
 
 SETTING_SALT = "crypto_salt"
 SETTING_WRAPPED_DEK = "crypto_wrapped_dek"
 SETTING_KDF = "crypto_kdf"
 SETTING_CIPHER = "crypto_cipher"
+SETTING_DEK_CHECK = "crypto_dek_check"
+DEK_CHECK_PLAINTEXT = b"mydiary-dek-check-v1"
 
 # One byte of self-description in front of every sealed value.
 CIPHER_AES_256_GCM = b"\x01"
+CIPHER_AES_256_GCM_AAD = b"\x02"
 
 # Values written before the move to AES-256 carry no tag of ours: they are raw
 # Fernet tokens, which are urlsafe-base64 *text*. Fernet's format version byte
@@ -343,6 +344,38 @@ class AlreadyUnlockedError(ValueError):
     pass
 
 
+class WeakPasswordError(PasswordTooShortError):
+    """Raised when a password is empty/whitespace or trivially repetitive."""
+
+
+_KDF_SPEC_RE = re.compile(r"^scrypt-n(\d+)-r(\d+)-p(\d+)$")
+_SCRYPT_MIN_N = 2**14
+_SCRYPT_MAX_N = 2**20
+_SCRYPT_MAX_R = 32
+_SCRYPT_MAX_P = 16
+
+
+def _wrapper_aad(salt_b64: str, kdf_spec: str, cipher_name: str) -> bytes:
+    return f"wrapper:{salt_b64}:{kdf_spec}:{cipher_name}".encode("utf-8")
+
+
+def _parse_kdf_spec(spec: str | None) -> tuple[int, int, int]:
+    if not spec:
+        return (SCRYPT_N, SCRYPT_R, SCRYPT_P)
+    match = _KDF_SPEC_RE.match(spec.strip())
+    if not match:
+        raise WrongPasswordError("Unsupported KDF configuration")
+    n, r, p = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if not (
+        _SCRYPT_MIN_N <= n <= _SCRYPT_MAX_N
+        and (n & (n - 1)) == 0
+        and 1 <= r <= _SCRYPT_MAX_R
+        and 1 <= p <= _SCRYPT_MAX_P
+    ):
+        raise WrongPasswordError("Unsupported KDF parameters")
+    return (n, r, p)
+
+
 @dataclass(frozen=True)
 class EncryptionInfo:
     enabled: bool  # content on disk is encrypted
@@ -364,33 +397,77 @@ def validate_password(password: str) -> None:
         raise PasswordTooShortError(
             f"Password must be at least {MIN_PASSWORD_LENGTH} characters"
         )
+    if not password.strip():
+        raise WeakPasswordError(
+            "Password cannot consist solely of whitespace"
+        )
+    if len(set(password)) < 3:
+        raise WeakPasswordError(
+            "Password is too repetitive; use at least 3 distinct characters"
+        )
 
 
-def derive_key(password: str, salt: bytes) -> bytes:
+def derive_key(
+    password: str,
+    salt: bytes,
+    n: int = SCRYPT_N,
+    r: int = SCRYPT_R,
+    p: int = SCRYPT_P,
+) -> bytes:
     """Stretch a password into a raw 32 byte key."""
-    kdf = Scrypt(
-        salt=salt, length=DEK_LENGTH, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P
-    )
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+    kdf = Scrypt(salt=salt, length=DEK_LENGTH, n=n, r=r, p=p)
     return kdf.derive(password.encode("utf-8"))
 
 
-def seal_value(key: bytes, plaintext: bytes) -> bytes:
+def seal_value(key: bytes, plaintext: bytes, aad: bytes | None = None) -> bytes:
     """Encrypt with AES-256-GCM, tagged with the format version.
 
     Layout: ``version || nonce || ciphertext||tag``.
+    When ``aad`` is provided, the version byte is ``0x02`` and ``aad`` is
+    authenticated alongside the ciphertext.
     """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
     nonce = os.urandom(NONCE_LENGTH)
-    body = AESGCM(key).encrypt(nonce, plaintext, None)
-    return CIPHER_AES_256_GCM + nonce + body
+    version = CIPHER_AES_256_GCM_AAD if aad is not None else CIPHER_AES_256_GCM
+    body = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return version + nonce + body
 
 
-def open_value(key: bytes, blob: bytes) -> bytes:
-    """Decrypt a value written by :func:`seal_value` or by an older build."""
+def open_value(
+    key: bytes,
+    blob: bytes,
+    aad: bytes | None = None,
+    allow_legacy: bool = False,
+) -> bytes:
+    """Decrypt a value written by :func:`seal_value` or (if allowed) an older build.
+
+    When ``allow_legacy`` is False (the default for normal runtime reads) and
+    ``aad`` is provided, only ``CIPHER_AES_256_GCM_AAD`` (0x02) blobs are
+    accepted so an attacker cannot downgrade or swap fields across rows by
+    substituting legacy 0x01 or Fernet ciphertext.
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
     blob = bytes(blob)
     if not blob:
         raise NotEncryptedError("This entry cannot be decrypted with the current key")
     version, body = blob[:1], blob[1:]
+    if version == CIPHER_AES_256_GCM_AAD:
+        if len(body) < NONCE_LENGTH + TAG_LENGTH or aad is None:
+            raise NotEncryptedError("This entry cannot be decrypted with the current key")
+        nonce, ciphertext = body[:NONCE_LENGTH], body[NONCE_LENGTH:]
+        try:
+            return AESGCM(key).decrypt(nonce, ciphertext, aad)
+        except Exception as exc:  # InvalidTag and friends
+            raise NotEncryptedError(
+                "This entry cannot be decrypted with the current key"
+            ) from exc
     if version == CIPHER_AES_256_GCM:
+        if aad is not None and not allow_legacy:
+            raise NotEncryptedError("Legacy ciphertext rejected; AAD is required")
         if len(body) < NONCE_LENGTH + TAG_LENGTH:
             raise NotEncryptedError("This entry cannot be decrypted with the current key")
         nonce, ciphertext = body[:NONCE_LENGTH], body[NONCE_LENGTH:]
@@ -401,8 +478,10 @@ def open_value(key: bytes, blob: bytes) -> bytes:
                 "This entry cannot be decrypted with the current key"
             ) from exc
     if version == FERNET_TOKEN_PREFIX:
-        # The leading "g" is part of the base64 text, not a tag, so the whole
-        # blob goes to Fernet.
+        if not allow_legacy:
+            raise NotEncryptedError("Legacy Fernet ciphertext rejected")
+        from cryptography.fernet import InvalidToken
+
         try:
             return _legacy_cipher(key).decrypt(blob)
         except InvalidToken as exc:
@@ -417,15 +496,17 @@ def value_cipher(blob) -> str:
     if not isinstance(blob, (bytes, bytearray, memoryview)) or not blob:
         return "plain text"
     head = bytes(blob)[:1]
-    if head == CIPHER_AES_256_GCM:
+    if head in (CIPHER_AES_256_GCM, CIPHER_AES_256_GCM_AAD):
         return CIPHER_NAME
     if head == FERNET_TOKEN_PREFIX:
         return LEGACY_CIPHER_NAME
     return f"unknown ({head!r})"
 
 
-def _legacy_cipher(key: bytes) -> Fernet:
+def _legacy_cipher(key: bytes):
     """Fernet, for reading values written before the move to AES-256."""
+    from cryptography.fernet import Fernet
+
     return Fernet(base64.urlsafe_b64encode(key))
 
 
@@ -485,8 +566,17 @@ class CryptoBox:
 
     @property
     def needs_upgrade(self) -> bool:
-        """True when the diary still holds pre-AES-256 key material."""
-        return self.enabled and self._settings.get(SETTING_CIPHER) != CIPHER_NAME
+        """True when the diary still holds pre-AES-256 or pre-AAD key material."""
+        if not self.enabled:
+            return False
+        if self._settings.get(SETTING_CIPHER) != CIPHER_NAME:
+            return True
+        wrapped = self._settings.get(SETTING_WRAPPED_DEK) or ""
+        try:
+            raw = base64.urlsafe_b64decode(wrapped.encode("utf-8"))
+            return raw[:1] != CIPHER_AES_256_GCM_AAD
+        except (ValueError, TypeError):
+            return True
 
     # --------------------------------------------------------- lock/unlock
 
@@ -522,13 +612,20 @@ class CryptoBox:
         salt_b64 = self._settings.get(SETTING_SALT)
         if not wrapped or not salt_b64:
             raise WrongPasswordError("No password has been set")
+        kdf_spec = self._settings.get(SETTING_KDF)
+        cipher_name = self._settings.get(SETTING_CIPHER)
         try:
-            kek = derive_key(password, base64.b64decode(salt_b64))
-            if self._settings.get(SETTING_CIPHER) == CIPHER_NAME:
+            n, r, p = _parse_kdf_spec(kdf_spec)
+            kek = derive_key(password, base64.b64decode(salt_b64), n=n, r=r, p=p)
+            if cipher_name == CIPHER_NAME:
                 raw = base64.urlsafe_b64decode(wrapped.encode("utf-8"))
-                return open_value(kek, raw)
+                if raw[:1] == CIPHER_AES_256_GCM_AAD:
+                    aad = _wrapper_aad(salt_b64, kdf_spec or "", cipher_name)
+                    return open_value(kek, raw, aad=aad)
+                # Legacy 0x01 wrapper (no AAD): accepted only during upgrade path
+                return open_value(kek, raw, allow_legacy=True)
             return _legacy_cipher(kek).decrypt(wrapped.encode("utf-8"))
-        except (InvalidToken, ValueError, TypeError, NotEncryptedError) as exc:
+        except Exception as exc:
             raise WrongPasswordError("Incorrect password") from exc
 
     def verify(self, password: str) -> bool:
@@ -540,20 +637,55 @@ class CryptoBox:
 
     # -------------------------------------------------------------- fields
 
-    def encrypt(self, value: str) -> bytes | str:
+    def encrypt(self, value: str, aad: bytes | None = None) -> bytes | str:
         """AES-256-GCM sealed bytes once a password is set, plain text otherwise."""
         if not self.enabled:
             return value
         if self._dek is None:
             raise NotEncryptedError("The diary is locked")
-        return seal_value(self._dek, value.encode("utf-8"))
+        return seal_value(self._dek, value.encode("utf-8"), aad=aad)
 
-    def decrypt(self, value) -> str:
+    def decrypt(
+        self,
+        value,
+        aad: bytes | None = None,
+        allow_plaintext: bool = False,
+        allow_legacy: bool = False,
+    ) -> str:
         if not isinstance(value, (bytes, bytearray, memoryview)):
+            if self.enabled and not allow_plaintext:
+                raise NotEncryptedError(
+                    "Plaintext entry found in an encrypted diary"
+                )
             return value  # plaintext row
         if self._dek is None:
             raise NotEncryptedError("The diary is locked")
-        return open_value(self._dek, value).decode("utf-8")
+        return open_value(
+            self._dek, value, aad=aad, allow_legacy=allow_legacy
+        ).decode("utf-8")
+
+    def verify_dek(self, dek: bytes) -> bool | None:
+        """Verify ``dek`` against the stored key-check value.
+
+        Returns ``True`` if verified, ``False`` if it fails, or ``None`` if
+        no key-check value is stored yet (legacy database).
+        """
+        encoded = self._settings.get(SETTING_DEK_CHECK)
+        if not encoded:
+            return None
+        try:
+            raw = base64.urlsafe_b64decode(encoded.encode("ascii"))
+            plain = open_value(dek, raw, aad=b"settings:dek_check")
+            return plain == DEK_CHECK_PLAINTEXT
+        except (ValueError, TypeError, NotEncryptedError):
+            return False
+
+    def _store_dek_check(self, dek: bytes) -> None:
+        sealed = seal_value(dek, DEK_CHECK_PLAINTEXT, aad=b"settings:dek_check")
+        self._settings.set(
+            SETTING_DEK_CHECK,
+            base64.urlsafe_b64encode(sealed).decode("ascii"),
+        )
 
     # ------------------------------------------------------------ password
 
@@ -584,6 +716,7 @@ class CryptoBox:
             SETTING_WRAPPED_DEK,
             SETTING_KDF,
             SETTING_CIPHER,
+            SETTING_DEK_CHECK,
         ):
             self._settings.delete(key)
         self._dek = None
@@ -591,22 +724,24 @@ class CryptoBox:
     def _store_wrapper(self, password: str, dek: bytes) -> None:
         """Seal ``dek`` under a freshly salted key derived from ``password``.
 
-        AES-256-GCM output is raw bytes, so it is base64 encoded to fit the
-        text settings column. The one byte format tag travels with it, which is
-        what lets :meth:`unwrap` tell a new wrapper from a legacy Fernet token.
+        AES-256-GCM output is raw bytes, base64-encoded for the settings column.
+        The salt, KDF spec, and cipher name are authenticated as AAD so any
+        tampering with wrapper metadata causes unwrap() to fail cleanly.
         """
         salt = os.urandom(SALT_LENGTH)
-        kek = derive_key(password, salt)
-        sealed = seal_value(kek, dek)
-        self._settings.set(SETTING_SALT, base64.b64encode(salt).decode("ascii"))
-        self._settings.set(
-            SETTING_KDF, f"scrypt-n{SCRYPT_N}-r{SCRYPT_R}-p{SCRYPT_P}"
-        )
+        salt_b64 = base64.b64encode(salt).decode("ascii")
+        kdf_spec = f"scrypt-n{SCRYPT_N}-r{SCRYPT_R}-p{SCRYPT_P}"
+        aad = _wrapper_aad(salt_b64, kdf_spec, CIPHER_NAME)
+        kek = derive_key(password, salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P)
+        sealed = seal_value(kek, dek, aad=aad)
+        self._settings.set(SETTING_SALT, salt_b64)
+        self._settings.set(SETTING_KDF, kdf_spec)
         self._settings.set(SETTING_CIPHER, CIPHER_NAME)
         self._settings.set(
             SETTING_WRAPPED_DEK,
             base64.urlsafe_b64encode(sealed).decode("ascii"),
         )
+        self._store_dek_check(dek)
 
 
 # --------------------------------------------------------------------------
@@ -643,18 +778,19 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
     id         TEXT PRIMARY KEY,
-    date       TEXT NOT NULL,
+    date       NOT NULL,
     title      NOT NULL,
     body       NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    created_at NOT NULL,
+    updated_at NOT NULL,
+    word_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_entries_date ON entries(date);
 CREATE INDEX IF NOT EXISTS idx_entries_updated ON entries(updated_at);
 
 CREATE TABLE IF NOT EXISTS trash (
     id         TEXT PRIMARY KEY,
-    deleted_at TEXT NOT NULL
+    deleted_at NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -668,8 +804,49 @@ CREATE TABLE IF NOT EXISTS app_settings (
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
+_EXPECTED_ENTRY_COLUMNS = {
+    "id",
+    "date",
+    "title",
+    "body",
+    "created_at",
+    "updated_at",
+}
+
+
+def _restrict_file_permissions(path: Path) -> None:
+    """Restrict sensitive files to owner read/write (0o600) on POSIX."""
+    if os.name == "posix" and path.exists():
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _precreate_restricted_file(path: Path) -> None:
+    """Create or truncate ``path`` with 0o600 permissions and O_NOFOLLOW."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        os.close(fd)
+    _restrict_file_permissions(path)
+
+
+def _entry_aad(entry_id: str, field_name: str) -> bytes:
+    return f"entry:{entry_id}:{field_name}".encode("utf-8")
+
+
+def _trash_aad(entry_id: str) -> bytes:
+    return f"trash:{entry_id}:deleted_at".encode("utf-8")
+
+
 class InvalidDatabaseError(ValueError):
     """The file is not a usable MyDiary database."""
+
+
+class EncryptionDowngradeError(InvalidDatabaseError):
+    """Incoming database is unencrypted while the local database is encrypted."""
 
 
 def validate_database_file(path: Path) -> None:
@@ -688,18 +865,30 @@ def validate_database_file(path: Path) -> None:
         raise InvalidDatabaseError(f"the file could not be read: {exc}") from exc
 
     try:
-        conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
     except sqlite3.Error as exc:
         raise InvalidDatabaseError(f"the database would not open: {exc}") from exc
     try:
+        objects = conn.execute(
+            "SELECT type, name FROM sqlite_master"
+        ).fetchall()
+        for obj_type, obj_name in objects:
+            if obj_type in ("trigger", "view"):
+                raise InvalidDatabaseError(
+                    f"the database contains disallowed {obj_type}: {obj_name}"
+                )
         tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
+            name for obj_type, name in objects if obj_type == "table"
         }
         if "entries" not in tables:
             raise InvalidDatabaseError("the database has no entries table")
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(entries)").fetchall()
+        }
+        if not _EXPECTED_ENTRY_COLUMNS.issubset(cols):
+            raise InvalidDatabaseError("the entries table schema is invalid")
         broken = conn.execute("PRAGMA integrity_check").fetchone()
         if broken and str(broken[0]).lower() != "ok":
             raise InvalidDatabaseError(f"the database is damaged: {broken[0]}")
@@ -750,6 +939,7 @@ class LocalStorage:
         self._conn: sqlite3.Connection | None = None
         self.settings_store: SettingsStore | None = None
         self.crypto: CryptoBox | None = None
+        self.skipped_corrupt_ids: list[str] = []
 
     # ------------------------------------------------------------------ setup
 
@@ -758,15 +948,37 @@ class LocalStorage:
             if self._conn is not None:
                 return
             self.root.mkdir(parents=True, exist_ok=True)
+            if not self.db_path.exists():
+                _precreate_restricted_file(self.db_path)
+            else:
+                _restrict_file_permissions(self.db_path)
             conn = sqlite3.connect(self.db_path, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA cache_size = -8000")
             conn.executescript(SCHEMA)
+            self._ensure_schema_migrations(conn)
             conn.commit()
+            _restrict_file_permissions(self.db_path)
+            for suffix in ("-wal", "-shm"):
+                _restrict_file_permissions(Path(f"{self.db_path}{suffix}"))
             self._conn = conn
             self.settings_store = SettingsStore(conn)
             self.crypto = CryptoBox(self.settings_store)
+
+    @staticmethod
+    def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(entries)").fetchall()
+        }
+        if "word_count" not in cols:
+            conn.execute(
+                "ALTER TABLE entries ADD COLUMN word_count INTEGER NOT NULL DEFAULT 0"
+            )
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -797,53 +1009,106 @@ class LocalStorage:
         """
         return self.backup(target)
 
-    def replace_database(self, source: Path, backup: Path | None = None) -> None:
-        """Swap in a database that came from the cloud.
+    @staticmethod
+    def _database_is_encrypted(path: Path) -> bool:
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "app_settings" not in tables:
+                return False
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (SETTING_WRAPPED_DEK,),
+            ).fetchone()
+            return bool(row and row[0])
+        except sqlite3.DatabaseError:
+            return False
+        finally:
+            conn.close()
 
-        ``backup``, when given, is written with :meth:`snapshot` rather than by
-        copying the file, for the same reason the upload is: a plain copy would
-        leave the newest entries behind in mydiary.db-wal and the "backup" would
-        be missing them.
-
-        The data key the user unlocked in this session is carried across the
-        swap and kept only if it still opens the incoming content, so downloading
-        the same diary back shows its entries straight away with no password
-        prompt. A database written with a different password carries a different
-        data key, so that one is dropped and the diary is left locked for the
-        caller to open.
-        """
+    def replace_database(
+        self,
+        source: Path,
+        backup: Path | None = None,
+        allow_encryption_downgrade: bool = False,
+    ) -> None:
+        """Atomically swap in a validated database that came from the cloud."""
         source = Path(source)
-        validate_database_file(source)
         with self._lock:
+            was_encrypted = bool(self.crypto is not None and self.crypto.enabled)
             box = self.crypto
             carried = box.dek if box is not None else None
-            if backup is not None and self.db_path.exists():
-                self.snapshot(Path(backup))
-            self.close()
-            # The write-ahead log belongs to the file that is on its way out.
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(f"{self.db_path}{suffix}")
-                if sidecar.exists():
-                    sidecar.unlink()
-            shutil.copy2(source, self.db_path)
-            self.ensure()
-            if carried is not None:
-                self._carry_key(carried)
+
+            self.root.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=self.root, prefix=".mydiary-replace-"
+            )
+            os.close(fd)
+            staged = Path(tmp_name)
+            try:
+                _restrict_file_permissions(staged)
+                shutil.copyfile(source, staged)
+                validate_database_file(staged)
+                if was_encrypted and not allow_encryption_downgrade:
+                    if not self._database_is_encrypted(staged):
+                        raise EncryptionDowngradeError(
+                            "The incoming database is not encrypted, while "
+                            "your local database is encrypted."
+                        )
+                with open(staged, "rb") as handle:
+                    os.fsync(handle.fileno())
+                if backup is not None and self.db_path.exists():
+                    self.snapshot(Path(backup))
+                self.close()
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{self.db_path}{suffix}")
+                    if sidecar.exists():
+                        sidecar.unlink()
+                os.replace(staged, self.db_path)
+                _restrict_file_permissions(self.db_path)
+                self.ensure()
+                if carried is not None:
+                    self._carry_key(carried)
+            finally:
+                if staged.exists():
+                    try:
+                        staged.unlink()
+                    except OSError:
+                        pass
 
     def _carry_key(self, dek: bytes) -> bool:
         """Keep ``dek`` as the session key when it opens the database in place.
 
         Returns ``False`` when it does not, which leaves the diary locked rather
-        than showing entries that decrypt to noise.
+        than showing entries that decrypt to noise or adopting a wrong key on an
+        empty database.
         """
         box = self._box()
         if not box.enabled:
             return True
+        verified = box.verify_dek(dek)
+        if verified is False:
+            box.lock()
+            return False
         box.adopt_dek(dek)
         try:
-            for row in self.conn.execute("SELECT title, body FROM entries").fetchall():
-                box.decrypt(row["title"])
-                box.decrypt(row["body"])
+            rows = self.conn.execute(
+                "SELECT id, title, body FROM entries"
+            ).fetchall()
+            if verified is None and not rows:
+                # Legacy database with no KCV and no entries: cannot verify
+                # that ``dek`` matches the wrapped key, so require unlock.
+                box.lock()
+                return False
+            for row in rows:
+                box.decrypt(row["title"], aad=_entry_aad(row["id"], "title"))
+                box.decrypt(row["body"], aad=_entry_aad(row["id"], "body"))
         except (NotEncryptedError, ValueError):
             box.lock()
             return False
@@ -852,50 +1117,173 @@ class LocalStorage:
     # --------------------------------------------------------------- settings
 
     def get_setting(self, key: str) -> str | None:
-        self.ensure()
-        assert self.settings_store is not None
-        return self.settings_store.get(key)
+        with self._lock:
+            self.ensure()
+            assert self.settings_store is not None
+            return self.settings_store.get(key)
 
     def set_setting(self, key: str, value: str) -> None:
-        self.ensure()
-        assert self.settings_store is not None
         with self._lock:
+            self.ensure()
+            assert self.settings_store is not None
             self.settings_store.set(key, value)
             self.conn.commit()
 
     # ------------------------------------------------------------------- read
 
-    def load_all(self) -> dict[str, DiaryEntry]:
-        self.ensure()
-        entries: dict[str, DiaryEntry] = {}
-        rows = self.conn.execute(
-            "SELECT id, date, title, body, created_at, updated_at FROM entries"
-        ).fetchall()
-        box = self._box()
-        for row in rows:
+    def load_summaries(self) -> dict[str, DiaryEntry]:
+        """Load entry metadata (date, title, timestamps, cached word_count)
+        without decrypting ``body`` so sidebar, calendar, and statistics open
+        quickly and keep plaintext bodies out of memory until selected."""
+        with self._lock:
+            self.ensure()
+            entries: dict[str, DiaryEntry] = {}
+            skipped: list[str] = []
+            rows = self.conn.execute(
+                "SELECT id, date, title, created_at, updated_at, word_count "
+                "FROM entries"
+            ).fetchall()
+            box = self._box()
+            for row in rows:
+                entry_id = row["id"]
+                try:
+                    entries[entry_id] = DiaryEntry(
+                        id=entry_id,
+                        date=box.decrypt(
+                            row["date"], aad=_entry_aad(entry_id, "date")
+                        ),
+                        title=box.decrypt(
+                            row["title"], aad=_entry_aad(entry_id, "title")
+                        ),
+                        body="",
+                        created_at=box.decrypt(
+                            row["created_at"],
+                            aad=_entry_aad(entry_id, "created_at"),
+                        ),
+                        updated_at=box.decrypt(
+                            row["updated_at"],
+                            aad=_entry_aad(entry_id, "updated_at"),
+                        ),
+                        cached_word_count=int(row["word_count"] or 0),
+                        body_loaded=False,
+                    )
+                except NotEncryptedError:
+                    skipped.append(entry_id)
+                    continue
+            self.skipped_corrupt_ids = skipped
+            return entries
+
+    def load_entry(self, entry_id: str) -> DiaryEntry | None:
+        """Decrypt and return a single full entry (including ``body``)."""
+        with self._lock:
+            self.ensure()
+            row = self.conn.execute(
+                "SELECT id, date, title, body, created_at, updated_at, word_count "
+                "FROM entries WHERE id = ?",
+                (entry_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            box = self._box()
+            body = box.decrypt(row["body"], aad=_entry_aad(entry_id, "body"))
+            return DiaryEntry(
+                id=entry_id,
+                date=box.decrypt(row["date"], aad=_entry_aad(entry_id, "date")),
+                title=box.decrypt(row["title"], aad=_entry_aad(entry_id, "title")),
+                body=body,
+                created_at=box.decrypt(
+                    row["created_at"], aad=_entry_aad(entry_id, "created_at")
+                ),
+                updated_at=box.decrypt(
+                    row["updated_at"], aad=_entry_aad(entry_id, "updated_at")
+                ),
+                cached_word_count=count_words(body),
+                body_loaded=True,
+            )
+
+    def iter_entries(self, entry_ids: list[str] | None = None):
+        """Yield decrypted entries one at a time to keep memory usage constant."""
+        with self._lock:
+            self.ensure()
+            ids = (
+                list(entry_ids)
+                if entry_ids is not None
+                else [
+                    row[0]
+                    for row in self.conn.execute("SELECT id FROM entries").fetchall()
+                ]
+            )
+        for entry_id in ids:
             try:
-                entries[row["id"]] = DiaryEntry(
-                    id=row["id"],
-                    date=row["date"],
-                    title=box.decrypt(row["title"]),
-                    body=box.decrypt(row["body"]),
-                    created_at=row["created_at"],
-                    updated_at=row["updated_at"],
-                )
+                entry = self.load_entry(entry_id)
             except NotEncryptedError:
-                # an unreadable row must not hide the rest of the diary
                 continue
-        return entries
+            if entry is not None:
+                yield entry
+
+    def load_all(self) -> dict[str, DiaryEntry]:
+        with self._lock:
+            self.ensure()
+            entries: dict[str, DiaryEntry] = {}
+            skipped: list[str] = []
+            rows = self.conn.execute(
+                "SELECT id, date, title, body, created_at, updated_at, word_count "
+                "FROM entries"
+            ).fetchall()
+            box = self._box()
+            for row in rows:
+                entry_id = row["id"]
+                try:
+                    body = box.decrypt(
+                        row["body"], aad=_entry_aad(entry_id, "body")
+                    )
+                    entries[entry_id] = DiaryEntry(
+                        id=entry_id,
+                        date=box.decrypt(
+                            row["date"], aad=_entry_aad(entry_id, "date")
+                        ),
+                        title=box.decrypt(
+                            row["title"], aad=_entry_aad(entry_id, "title")
+                        ),
+                        body=body,
+                        created_at=box.decrypt(
+                            row["created_at"],
+                            aad=_entry_aad(entry_id, "created_at"),
+                        ),
+                        updated_at=box.decrypt(
+                            row["updated_at"],
+                            aad=_entry_aad(entry_id, "updated_at"),
+                        ),
+                        cached_word_count=count_words(body),
+                        body_loaded=True,
+                    )
+                except NotEncryptedError:
+                    skipped.append(entry_id)
+                    continue
+            self.skipped_corrupt_ids = skipped
+            return entries
 
     def count(self) -> int:
-        self.ensure()
-        return int(self.conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0])
+        with self._lock:
+            self.ensure()
+            return int(
+                self.conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+            )
 
     def total_words(self) -> int:
-        return sum(e.word_count for e in self.load_all().values())
+        with self._lock:
+            self.ensure()
+            return int(
+                self.conn.execute(
+                    "SELECT COALESCE(SUM(word_count), 0) FROM entries"
+                ).fetchone()[0]
+            )
 
     def get(self, entry_id: str) -> DiaryEntry | None:
-        return self.load_all().get(entry_id)
+        try:
+            return self.load_entry(entry_id)
+        except NotEncryptedError:
+            return None
 
     # ------------------------------------------------------------------ write
 
@@ -925,31 +1313,35 @@ class LocalStorage:
             self.conn.commit()
 
     def _write_row(self, entry: DiaryEntry, box: CryptoBox) -> None:
+        wc = count_words(entry.body) if entry.body_loaded else int(entry.cached_word_count or 0)
         self.conn.execute(
-            "INSERT INTO entries(id, date, title, body, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?) "
+            "INSERT INTO entries(id, date, title, body, created_at, updated_at, word_count) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "  date = excluded.date, title = excluded.title, "
-            "  body = excluded.body, updated_at = excluded.updated_at",
+            "  body = excluded.body, updated_at = excluded.updated_at, "
+            "  word_count = excluded.word_count",
             (
                 entry.id,
-                entry.date,
-                box.encrypt(entry.title),
-                box.encrypt(entry.body),
-                entry.created_at,
-                entry.updated_at,
+                box.encrypt(entry.date, aad=_entry_aad(entry.id, "date")),
+                box.encrypt(entry.title, aad=_entry_aad(entry.id, "title")),
+                box.encrypt(entry.body, aad=_entry_aad(entry.id, "body")),
+                box.encrypt(entry.created_at, aad=_entry_aad(entry.id, "created_at")),
+                box.encrypt(entry.updated_at, aad=_entry_aad(entry.id, "updated_at")),
+                wc,
             ),
         )
 
     def delete(self, entry_id: str) -> None:
         """Remove the entry and record it in the trash, so it can be restored."""
         self.ensure()
+        box = self._box()
         with self._lock:
             self.conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
             self.conn.execute(
                 "INSERT INTO trash(id, deleted_at) VALUES(?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at",
-                (entry_id, now_iso()),
+                (entry_id, box.encrypt(now_iso(), aad=_trash_aad(entry_id))),
             )
             self.conn.commit()
 
@@ -964,11 +1356,21 @@ class LocalStorage:
     # ------------------------------------------------------------------ trash
 
     def load_trash(self) -> dict[str, str]:
-        self.ensure()
-        return {
-            row["id"]: row["deleted_at"]
-            for row in self.conn.execute("SELECT id, deleted_at FROM trash")
-        }
+        with self._lock:
+            self.ensure()
+            box = self._box()
+            out: dict[str, str] = {}
+            for row in self.conn.execute("SELECT id, deleted_at FROM trash"):
+                entry_id = row["id"]
+                try:
+                    out[entry_id] = box.decrypt(
+                        row["deleted_at"],
+                        aad=_trash_aad(entry_id),
+                        allow_plaintext=True,
+                    )
+                except NotEncryptedError:
+                    continue
+            return out
 
     def merge_trash(self, remote: dict[str, str]) -> dict[str, str]:
         merged = self.load_trash()
@@ -977,13 +1379,21 @@ class LocalStorage:
 
     def replace_trash(self, trash: dict[str, str]) -> None:
         self.ensure()
+        box = self._box()
         with self._lock:
-            self.conn.execute("DELETE FROM trash")
-            self.conn.executemany(
-                "INSERT INTO trash(id, deleted_at) VALUES(?, ?)",
-                list(trash.items()),
-            )
-            self.conn.commit()
+            try:
+                self.conn.execute("DELETE FROM trash")
+                self.conn.executemany(
+                    "INSERT INTO trash(id, deleted_at) VALUES(?, ?)",
+                    [
+                        (entry_id, box.encrypt(ts, aad=_trash_aad(entry_id)))
+                        for entry_id, ts in trash.items()
+                    ],
+                )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
 
     # ------------------------------------------------------------- encryption
 
@@ -1005,75 +1415,161 @@ class LocalStorage:
         return not self._box().is_unlocked
 
     def unlock(self, password: str) -> None:
-        self._box().unlock(password)
-        self._upgrade_cipher()
+        with self._lock:
+            self._box().unlock(password)
+            box = self._box()
+            if box.dek is not None and box.verify_dek(box.dek) is None:
+                box._store_dek_check(box.dek)
+                self.conn.commit()
+            self._upgrade_cipher()
+
+    def _needs_aad_upgrade(self, value) -> bool:
+        return (
+            not isinstance(value, (bytes, bytearray, memoryview))
+            or bytes(value)[:1] != CIPHER_AES_256_GCM_AAD
+        )
 
     def _upgrade_cipher(self) -> int:
-        """Re-seal any row still written with the pre-AES-256 cipher.
-
-        Content carries its own format tag, so a diary written by an older
-        build keeps working after the switch. This rewrites those rows in place
-        the first time the diary is unlocked, so a long-lived database does not
-        stay half AES-128 forever. Returns the number of rows rewritten.
-        """
-        box = self._box()
-        if not box.is_unlocked:
-            return 0
-        rows = self.conn.execute(
-            "SELECT id, title, body FROM entries"
-        ).fetchall()
-        stale = [
-            row
-            for row in rows
-            if any(
-                isinstance(field, (bytes, bytearray, memoryview))
-                and bytes(field)[:1] != CIPHER_AES_256_GCM
-                for field in (row["title"], row["body"])
-            )
-        ]
-        if not stale:
-            return 0
+        """Re-seal any row still written with plaintext metadata, pre-AAD, or legacy cipher."""
         with self._lock:
-            for row in stale:
-                self.conn.execute(
-                    "UPDATE entries SET title = ?, body = ? WHERE id = ?",
-                    (
-                        box.encrypt(box.decrypt(row["title"])),
-                        box.encrypt(box.decrypt(row["body"])),
-                        row["id"],
-                    ),
-                )
-            self.conn.commit()
-        return len(stale)
+            box = self._box()
+            if not box.is_unlocked or not box.enabled:
+                return 0
+            try:
+                rows = self.conn.execute(
+                    "SELECT id, date, title, body, created_at, updated_at, word_count FROM entries"
+                ).fetchall()
+                stale = [
+                    row
+                    for row in rows
+                    if any(
+                        self._needs_aad_upgrade(row[col])
+                        for col in ("date", "title", "body", "created_at", "updated_at")
+                    )
+                ]
+                for row in stale:
+                    entry_id = row["id"]
+                    date_val = box.decrypt(
+                        row["date"],
+                        aad=_entry_aad(entry_id, "date"),
+                        allow_plaintext=True,
+                        allow_legacy=True,
+                    )
+                    title = box.decrypt(
+                        row["title"],
+                        aad=_entry_aad(entry_id, "title"),
+                        allow_plaintext=True,
+                        allow_legacy=True,
+                    )
+                    body = box.decrypt(
+                        row["body"],
+                        aad=_entry_aad(entry_id, "body"),
+                        allow_plaintext=True,
+                        allow_legacy=True,
+                    )
+                    created = box.decrypt(
+                        row["created_at"],
+                        aad=_entry_aad(entry_id, "created_at"),
+                        allow_plaintext=True,
+                        allow_legacy=True,
+                    )
+                    updated = box.decrypt(
+                        row["updated_at"],
+                        aad=_entry_aad(entry_id, "updated_at"),
+                        allow_plaintext=True,
+                        allow_legacy=True,
+                    )
+                    self.conn.execute(
+                        "UPDATE entries SET date = ?, title = ?, body = ?, "
+                        "created_at = ?, updated_at = ?, word_count = ? WHERE id = ?",
+                        (
+                            box.encrypt(date_val, aad=_entry_aad(entry_id, "date")),
+                            box.encrypt(title, aad=_entry_aad(entry_id, "title")),
+                            box.encrypt(body, aad=_entry_aad(entry_id, "body")),
+                            box.encrypt(created, aad=_entry_aad(entry_id, "created_at")),
+                            box.encrypt(updated, aad=_entry_aad(entry_id, "updated_at")),
+                            count_words(body),
+                            entry_id,
+                        ),
+                    )
+                trash_rows = self.conn.execute(
+                    "SELECT id, deleted_at FROM trash"
+                ).fetchall()
+                stale_trash = [
+                    r for r in trash_rows if self._needs_aad_upgrade(r["deleted_at"])
+                ]
+                for row in stale_trash:
+                    entry_id = row["id"]
+                    ts = box.decrypt(
+                        row["deleted_at"],
+                        aad=_trash_aad(entry_id),
+                        allow_plaintext=True,
+                        allow_legacy=True,
+                    )
+                    self.conn.execute(
+                        "UPDATE trash SET deleted_at = ? WHERE id = ?",
+                        (box.encrypt(ts, aad=_trash_aad(entry_id)), entry_id),
+                    )
+                if not stale and not stale_trash:
+                    return 0
+                self.conn.commit()
+                self._purge_free_pages()
+                return len(stale)
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def lock(self) -> None:
-        self._box().lock()
+        with self._lock:
+            self._box().lock()
 
     def set_password(self, password: str) -> None:
-        """Enable encryption, re-encrypting every existing entry."""
+        """Enable encryption, re-encrypting every existing entry and metadata."""
         validate_password(password)
-        self.ensure()
-        box = self._box()
         with self._lock:
-            created = box.set_password(password)
+            self.ensure()
+            box = self._box()
+            try:
+                created = box.set_password(password)
+                if created:
+                    self._reencrypt_all()
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             if created:
-                self._reencrypt_all()
-            self.conn.commit()
+                self._purge_free_pages()
 
     def change_password(self, old_password: str, new_password: str) -> None:
-        self.ensure()
-        self._box().change_password(old_password, new_password)
-        self.conn.commit()
+        with self._lock:
+            self.ensure()
+            try:
+                self._box().change_password(old_password, new_password)
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def remove_password(self, password: str) -> None:
         """Verify the password, then store every entry as plain text again."""
-        self.ensure()
-        box = self._box()
         with self._lock:
+            self.ensure()
+            box = self._box()
             box.unwrap(password)  # raises WrongPasswordError
-            self._decrypt_all()
-            box.forget_password()
-            self.conn.commit()
+            try:
+                self._decrypt_all()
+                box.forget_password()
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def _purge_free_pages(self) -> None:
+        """Flush WAL and VACUUM so old plaintext/legacy pages are removed."""
+        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.conn.execute("VACUUM")
+        self.conn.commit()
+        _restrict_file_permissions(self.db_path)
 
     def _reencrypt_all(self) -> None:
         rows = self.conn.execute(
@@ -1081,48 +1577,105 @@ class LocalStorage:
         ).fetchall()
         box = self._box()
         for row in rows:
-            title = box.decrypt(row["title"])
-            body = box.decrypt(row["body"])
+            entry_id = row["id"]
+            date_val = box.decrypt(
+                row["date"], aad=_entry_aad(entry_id, "date"), allow_plaintext=True
+            )
+            title = box.decrypt(
+                row["title"], aad=_entry_aad(entry_id, "title"), allow_plaintext=True
+            )
+            body = box.decrypt(
+                row["body"], aad=_entry_aad(entry_id, "body"), allow_plaintext=True
+            )
+            created = box.decrypt(
+                row["created_at"],
+                aad=_entry_aad(entry_id, "created_at"),
+                allow_plaintext=True,
+            )
+            updated = box.decrypt(
+                row["updated_at"],
+                aad=_entry_aad(entry_id, "updated_at"),
+                allow_plaintext=True,
+            )
             self.conn.execute(
-                "UPDATE entries SET title = ?, body = ? WHERE id = ?",
-                (box.encrypt(title), box.encrypt(body), row["id"]),
+                "UPDATE entries SET date = ?, title = ?, body = ?, "
+                "created_at = ?, updated_at = ?, word_count = ? WHERE id = ?",
+                (
+                    box.encrypt(date_val, aad=_entry_aad(entry_id, "date")),
+                    box.encrypt(title, aad=_entry_aad(entry_id, "title")),
+                    box.encrypt(body, aad=_entry_aad(entry_id, "body")),
+                    box.encrypt(created, aad=_entry_aad(entry_id, "created_at")),
+                    box.encrypt(updated, aad=_entry_aad(entry_id, "updated_at")),
+                    count_words(body),
+                    entry_id,
+                ),
+            )
+        for row in self.conn.execute("SELECT id, deleted_at FROM trash").fetchall():
+            entry_id = row["id"]
+            ts = box.decrypt(
+                row["deleted_at"],
+                aad=_trash_aad(entry_id),
+                allow_plaintext=True,
+            )
+            self.conn.execute(
+                "UPDATE trash SET deleted_at = ? WHERE id = ?",
+                (box.encrypt(ts, aad=_trash_aad(entry_id)), entry_id),
             )
 
     def _decrypt_all(self) -> None:
         rows = self.conn.execute(
-            "SELECT id, title, body FROM entries"
+            "SELECT id, date, title, body, created_at, updated_at FROM entries"
         ).fetchall()
         box = self._box()
         for row in rows:
-            title = box.decrypt(row["title"])
-            body = box.decrypt(row["body"])
+            entry_id = row["id"]
+            date_val = box.decrypt(row["date"], aad=_entry_aad(entry_id, "date"))
+            title = box.decrypt(row["title"], aad=_entry_aad(entry_id, "title"))
+            body = box.decrypt(row["body"], aad=_entry_aad(entry_id, "body"))
+            created = box.decrypt(
+                row["created_at"], aad=_entry_aad(entry_id, "created_at")
+            )
+            updated = box.decrypt(
+                row["updated_at"], aad=_entry_aad(entry_id, "updated_at")
+            )
             self.conn.execute(
-                "UPDATE entries SET title = ?, body = ? WHERE id = ?",
-                (title, body, row["id"]),
+                "UPDATE entries SET date = ?, title = ?, body = ?, "
+                "created_at = ?, updated_at = ?, word_count = ? WHERE id = ?",
+                (date_val, title, body, created, updated, count_words(body), entry_id),
+            )
+        for row in self.conn.execute("SELECT id, deleted_at FROM trash").fetchall():
+            entry_id = row["id"]
+            ts = box.decrypt(row["deleted_at"], aad=_trash_aad(entry_id))
+            self.conn.execute(
+                "UPDATE trash SET deleted_at = ? WHERE id = ?",
+                (ts, entry_id),
             )
 
     # ------------------------------------------------------------------ misc
 
     def backup(self, target: Path | None = None) -> Path:
         """Consistent copy of the database using SQLite's backup API."""
-        self.ensure()
-        target = Path(target or (self.root / f"mydiary-backup-{now_iso()[:10]}.db"))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            target.unlink()
         with self._lock:
+            self.ensure()
+            target = Path(
+                target or (self.root / f"mydiary-backup-{now_iso()[:10]}.db")
+            )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _precreate_restricted_file(target)
             destination = sqlite3.connect(target)
             try:
                 with destination:
                     self.conn.backup(destination)
             finally:
                 destination.close()
-        return target
+            _restrict_file_permissions(target)
+            return target
 
     def vacuum(self) -> None:
-        self.ensure()
-        self.conn.execute("VACUUM")
-        self.conn.commit()
+        with self._lock:
+            self.ensure()
+            self.conn.execute("VACUUM")
+            self.conn.commit()
 
     def file_size(self) -> int:
         return self.db_path.stat().st_size if self.db_path.is_file() else 0
@@ -1354,6 +1907,7 @@ FOLDER_MIME = "application/vnd.google-apps.folder"
 FOLDER_STATE_FILENAME = "drive_folder.json"
 DB_MIME = "application/x-sqlite3"
 CREDENTIALS_URL = "https://console.cloud.google.com/apis/credentials"
+MAX_REMOTE_DB_BYTES = 256 * 1024 * 1024
 
 
 class DriveAuthError(RuntimeError):
@@ -1457,10 +2011,30 @@ class DriveSync:
         return True
 
     def disconnect(self) -> None:
+        token_file = self._token_path()
+        if token_file.is_file():
+            try:
+                data = json.loads(token_file.read_text(encoding="utf-8"))
+                token_to_revoke = data.get("refresh_token") or data.get("token")
+                if token_to_revoke:
+                    import urllib.parse
+                    import urllib.request
+
+                    body = urllib.parse.urlencode({"token": token_to_revoke}).encode("ascii")
+                    req = urllib.request.Request(
+                        "https://oauth2.googleapis.com/revoke",
+                        data=body,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=10):
+                        pass
+            except Exception:  # noqa: BLE001 - local cleanup must always proceed
+                pass
         self._service = None
         self._folder_id = None
         for path in (
-            self._token_path(),
+            token_file,
             self.storage.root / FOLDER_STATE_FILENAME,
             self.storage.root / SYNC_MARKER_FILENAME,
         ):
@@ -1492,8 +2066,12 @@ class DriveSync:
     def _marker_path(self) -> Path:
         return self.storage.root / SYNC_MARKER_FILENAME
 
+    @staticmethod
+    def _is_valid_drive_id(value: str | None) -> bool:
+        return bool(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{10,128}", value))
+
     def _remote_folder_id(self) -> str:
-        if self._folder_id:
+        if self._folder_id and self._is_valid_drive_id(self._folder_id):
             return self._folder_id
 
         state = self._folder_state_file()
@@ -1501,7 +2079,7 @@ class DriveSync:
             try:
                 data = json.loads(state.read_text(encoding="utf-8"))
                 folder_id = data.get("folder_id")
-                if folder_id and self._folder_exists(folder_id):
+                if self._is_valid_drive_id(folder_id) and self._folder_exists(folder_id):
                     self._folder_id = folder_id
                     return folder_id
             except (OSError, ValueError, AttributeError):
@@ -1509,6 +2087,7 @@ class DriveSync:
 
         folder_id = self._find_or_create_folder()
         try:
+            _precreate_restricted_file(state)
             state.write_text(
                 json.dumps(
                     {"folder_id": folder_id, "name": DRIVE_FOLDER_NAME},
@@ -1516,6 +2095,7 @@ class DriveSync:
                 ),
                 encoding="utf-8",
             )
+            _restrict_file_permissions(state)
         except OSError:
             pass
         self._folder_id = folder_id
@@ -1563,14 +2143,16 @@ class DriveSync:
     def open_folder_in_browser(self) -> None:
         import webbrowser
 
-        webbrowser.open(
-            f"https://drive.google.com/drive/folders/{self._remote_folder_id()}"
-        )
+        folder_id = self._remote_folder_id()
+        if not self._is_valid_drive_id(folder_id):
+            raise DriveSyncError("Invalid Google Drive folder ID")
+        webbrowser.open(f"https://drive.google.com/drive/folders/{folder_id}")
 
     # ------------------------------------------------------------ drive calls
 
     def _remote_db_meta(self, folder_id: str) -> dict | None:
         """Metadata for the single database file, or None if there is none."""
+        safe_folder_id = folder_id.replace("\\", "\\\\").replace("'", "\\'")
         found: dict | None = None
         page_token = None
         while True:
@@ -1578,7 +2160,7 @@ class DriveSync:
                 self.service.files()
                 .list(
                     q=(
-                        f"'{folder_id}' in parents and trashed=false "
+                        f"'{safe_folder_id}' in parents and trashed=false "
                         f"and name='{DB_FILENAME}'"
                     ),
                     spaces="drive",
@@ -1605,14 +2187,19 @@ class DriveSync:
     def _download_db(self, file_id: str, target: Path) -> Path:
         from googleapiclient.http import MediaIoBaseDownload
 
-        buffer = io.BytesIO()
-        downloader = MediaIoBaseDownload(
-            buffer, self.service.files().get_media(fileId=file_id)
-        )
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-        target.write_bytes(buffer.getvalue())
+        with open(target, "wb") as buffer:
+            downloader = MediaIoBaseDownload(
+                buffer, self.service.files().get_media(fileId=file_id)
+            )
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+                buffer.flush()
+                if target.stat().st_size > MAX_REMOTE_DB_BYTES:
+                    raise DriveSyncError(
+                        "The cloud database exceeds the maximum allowed size."
+                    )
+        _restrict_file_permissions(target)
         return target
 
     def _upload_db(self, name: str, source: Path, parent: str) -> dict:
@@ -1671,9 +2258,11 @@ class DriveSync:
         state["remote_size"] = meta.get("size", "")
         state["remote_modified"] = _parse_drive_time(meta.get("modifiedTime"))
         state[f"last_{direction}"] = _now_iso()
-        self._marker_path().write_text(
+        marker = self._marker_path()
+        marker.write_text(
             json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        _restrict_file_permissions(marker)
 
     # ------------------------------------------------------- upload / download
 
@@ -1734,6 +2323,16 @@ class DriveSync:
                 "folder yet, so there is nothing to download. Use Upload to put "
                 "this device's database there first."
             )
+
+        remote_size = remote.get("size")
+        if remote_size is not None:
+            try:
+                if int(remote_size) > MAX_REMOTE_DB_BYTES:
+                    raise DriveSyncError(
+                        "The cloud database exceeds the maximum allowed size."
+                    )
+            except ValueError:
+                pass
 
         with tempfile.TemporaryDirectory(prefix="mydiary-sync-") as tmp:
             tmpdir = Path(tmp)
@@ -1825,7 +2424,14 @@ def _client_config() -> dict:
 
 def _save_credentials(creds, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(creds.to_json(), encoding="utf-8")
+    if os.name == "posix":
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(creds.to_json())
+    else:
+        path.write_text(creds.to_json(), encoding="utf-8")
+    _restrict_file_permissions(path)
 
 
 def _parse_drive_time(value) -> float:
@@ -1885,18 +2491,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import msoffcrypto
-from docx import Document
-from docx.document import Document as DocxDocument
-from docx.oxml.ns import qn
-from docx.table import Table
-from docx.text.paragraph import Paragraph
-from msoffcrypto.exceptions import (
-    DecryptionError,
-    FileFormatError,
-    InvalidKeyError,
-    ParseError,
-)
+# Heavy Word-processing modules (msoffcrypto, python-docx) are imported lazily.
 
 
 #: A dated heading: the date on its own, or the date then the rest of the line.
@@ -1922,6 +2517,52 @@ LINE_BREAK = "\n"
 #: mistaken for a heading, and clipping it keeps one such line from filling the
 #: whole entry list.
 MAX_TITLE_CHARS = 80
+MAX_WORD_FILE_BYTES = 50 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+MAX_SINGLE_ENTRY_BYTES = 100 * 1024 * 1024
+MAX_ZIP_ENTRIES = 2000
+IMPORT_BATCH_SIZE = 200
+
+
+class _BoundedBytesIO(io.BytesIO):
+    """BytesIO buffer that aborts decryption if output exceeds a byte cap."""
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self._max_bytes = max_bytes
+
+    def write(self, b) -> int:  # noqa: D102
+        if self.tell() + len(b) > self._max_bytes:
+            raise NotAWordFileError(
+                "The decrypted Word document exceeds the maximum allowed size."
+            )
+        return super().write(b)
+
+
+def _validate_docx_archive(raw: bytes) -> None:
+    """Reject ZIP bombs before handing bytes to python-docx/lxml."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise NotAWordFileError(
+                    "The Word document contains too many archive entries."
+                )
+            total = 0
+            for info in infos:
+                if info.file_size > MAX_SINGLE_ENTRY_BYTES:
+                    raise NotAWordFileError(
+                        "An entry inside the Word document exceeds the size limit."
+                    )
+                total += info.file_size
+                if total > MAX_UNCOMPRESSED_BYTES:
+                    raise NotAWordFileError(
+                        "The uncompressed Word document exceeds the size limit."
+                    )
+    except zipfile.BadZipFile as exc:
+        raise NotAWordFileError(
+            "This file is not a valid Word (.docx) archive."
+        ) from exc
 
 
 class WordImportError(Exception):
@@ -1943,6 +2584,26 @@ class NoEntriesFoundError(WordImportError):
 # --------------------------------------------------------------------- read
 
 
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ZIP_MAGIC = b"PK\x03\x04"
+
+
+def is_encrypted_header(path: Path | str) -> bool:
+    """Fast check reading only the first 8 bytes (no full 50 MB read)."""
+    path = Path(path)
+    if not path.is_file():
+        raise NotAWordFileError(f"No such file: {path}")
+    if path.stat().st_size > MAX_WORD_FILE_BYTES:
+        raise NotAWordFileError("The Word document exceeds the 50 MB size limit.")
+    with open(path, "rb") as handle:
+        head = handle.read(8)
+    if head.startswith(_OLE2_MAGIC):
+        return True
+    if head.startswith(_ZIP_MAGIC):
+        return False
+    raise NotAWordFileError("This file is not a Word document MyDiary can open.")
+
+
 def is_encrypted(path: Path | str) -> bool:
     """Whether ``path`` is a Word file that needs a password to open.
 
@@ -1957,17 +2618,16 @@ def _read(path: Path | str) -> bytes:
     path = Path(path)
     if not path.is_file():
         raise NotAWordFileError(f"No such file: {path}")
+    if path.stat().st_size > MAX_WORD_FILE_BYTES:
+        raise NotAWordFileError("The Word document exceeds the 50 MB size limit.")
     return path.read_bytes()
 
 
 def is_encrypted_bytes(raw: bytes) -> bool:
-    """Whether a Word file held in memory is encrypted.
+    """Whether a Word file held in memory is encrypted."""
+    import msoffcrypto
+    from msoffcrypto.exceptions import FileFormatError, ParseError
 
-    A file that is not an Office document at all raises
-    :class:`NotAWordFileError` rather than answering "no": the importer has no
-    way to read it either way, and a plain "not encrypted" would have the user
-    type a password that can never help.
-    """
     try:
         return bool(msoffcrypto.OfficeFile(io.BytesIO(raw)).is_encrypted())
     except (FileFormatError, ParseError) as exc:
@@ -1976,22 +2636,23 @@ def is_encrypted_bytes(raw: bytes) -> bool:
         ) from exc
 
 
-def open_document(path: Path | str, password: str = "") -> DocxDocument:
-    """Open a Word file, decrypting it with ``password`` if it is protected.
-
-    A plain document is read directly, so the importer works on a diary that was
-    saved without a password.
-    """
+def open_document(path: Path | str, password: str = ""):
+    """Open a Word file, decrypting it with ``password`` if it is protected."""
     name = Path(path).name
-    return document_from_bytes(_read(path), password, name)
+    raw = _read(path)
+    try:
+        return document_from_bytes(raw, password, name)
+    finally:
+        del raw
 
 
-def document_from_bytes(
-    raw: bytes, password: str = "", name: str = "the document"
-) -> DocxDocument:
-    """Open a Word file already held in memory."""
+def document_from_bytes(raw: bytes, password: str = "", name: str = "the document"):
+    """Open a Word file already held in memory after archive safety checks."""
+    from docx import Document
+
     if is_encrypted_bytes(raw):
         raw = decrypt_bytes(raw, password)
+    _validate_docx_archive(raw)
     try:
         return Document(io.BytesIO(raw))
     except Exception as exc:  # python-docx raises a wide range of errors
@@ -2001,12 +2662,15 @@ def document_from_bytes(
 
 
 def decrypt_bytes(raw: bytes, password: str) -> bytes:
-    """Return the plaintext of an encrypted Office file.
+    """Return the plaintext of an encrypted Office file with size limits."""
+    import msoffcrypto
+    from msoffcrypto.exceptions import (
+        DecryptionError,
+        FileFormatError,
+        InvalidKeyError,
+        ParseError,
+    )
 
-    Word reports a bad password by refusing the key, and a truncated or
-    tampered file by failing the decryption; both are reported as a wrong
-    password, because from the user's side there is nothing else to try.
-    """
     if not password:
         raise WrongWordPasswordError(
             "This document is encrypted, so a password is required."
@@ -2014,8 +2678,10 @@ def decrypt_bytes(raw: bytes, password: str) -> bytes:
     try:
         office = msoffcrypto.OfficeFile(io.BytesIO(raw))
         office.load_key(password=password)
-        out = io.BytesIO()
+        out = _BoundedBytesIO(MAX_UNCOMPRESSED_BYTES)
         office.decrypt(out)
+    except NotAWordFileError:
+        raise
     except (InvalidKeyError, DecryptionError) as exc:
         raise WrongWordPasswordError("That password is not correct.") from exc
     except (FileFormatError, ParseError) as exc:
@@ -2028,7 +2694,7 @@ def decrypt_bytes(raw: bytes, password: str) -> bytes:
 # -------------------------------------------------------------------- parse
 
 
-def parse_entries(document: DocxDocument) -> list[DiaryEntry]:
+def parse_entries(document) -> list[DiaryEntry]:
     """Turn an open document into entries, in the order they appear.
 
     Blocks are walked in document order and tables are flattened into their
@@ -2090,8 +2756,12 @@ class _Builder:
         )
 
 
-def iter_blocks(document: DocxDocument):
+def iter_blocks(document):
     """Yield the document's top-level paragraphs and tables, in order."""
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
     body = document.element.body
     for child in body.iterchildren():
         if child.tag == qn("w:p"):
@@ -2102,6 +2772,8 @@ def iter_blocks(document: DocxDocument):
 
 def _block_lines(block) -> list[str]:
     """The paragraph texts of one block, tables flattened cell by cell."""
+    from docx.table import Table
+
     if isinstance(block, Table):
         return [
             paragraph.text
@@ -2109,17 +2781,13 @@ def _block_lines(block) -> list[str]:
             for cell in row.cells
             for paragraph in cell.paragraphs
         ]
-    # A Word line break inside a paragraph arrives as "\n" in ``.text``.
     return block.text.split("\n")
 
 
 def _date_heading(block, text: str) -> re.Match | None:
-    """The date match for ``text``, when it opens a new entry, else ``None``.
+    """The date match for ``text``, when it opens a new entry, else ``None``."""
+    from docx.text.paragraph import Paragraph
 
-    Both conditions are needed: a heading level, and text that actually starts
-    with a date. Either on its own would let a plain paragraph of body text open
-    a bogus entry.
-    """
     if not isinstance(block, Paragraph):
         return None
     if _heading_level(block) != ENTRY_HEADING_LEVEL:
@@ -2127,15 +2795,10 @@ def _date_heading(block, text: str) -> re.Match | None:
     return HEADING_RE.match(text.strip())
 
 
-def _heading_level(paragraph: Paragraph) -> int | None:
-    """The outline level of ``paragraph``, or ``None`` if it is not a heading.
+def _heading_level(paragraph) -> int | None:
+    """The outline level of ``paragraph``, or ``None`` if it is not a heading."""
+    from docx.oxml.ns import qn
 
-    Word records a heading three ways, and a diary saved on a Chinese or
-    Japanese machine may use any of them: the style name ("Heading 2" or its
-    localised form), the style id ("Heading2", or "2" for a localised build),
-    and the paragraph's own ``w:outlineLvl``. The name is checked first, then
-    the id, and the outline level settles anything the two disagree about.
-    """
     style = paragraph.style
     if style is not None:
         for value in (style.name, style.style_id):
@@ -2145,7 +2808,6 @@ def _heading_level(paragraph: Paragraph) -> int | None:
             if match:
                 return int(match.group(1))
             if value.strip().isdigit():
-                # A localised Word writes the style id as the bare level.
                 return int(value.strip())
 
     properties = paragraph._p.pPr
@@ -2243,17 +2905,17 @@ def plan_import(
 
 
 def run_import(storage, plan: ImportPlan) -> int:
-    """Write a plan's additions and return how many entries were added.
-
-    Every imported entry gets a fresh id, so one that was deleted in MyDiary and
-    is imported again from Word comes back as a new entry rather than as the
-    deleted one, and the old tombstone keeps pointing at an id that no longer
-    exists.
-    """
+    """Write a plan's additions in batches and release temporary references."""
     if not plan.added:
         return 0
-    storage.save_many(plan.added)
-    return len(plan.added)
+    total = 0
+    for start in range(0, len(plan.added), IMPORT_BATCH_SIZE):
+        batch = plan.added[start : start + IMPORT_BATCH_SIZE]
+        storage.save_many(batch)
+        total += len(batch)
+    plan.added.clear()
+    gc.collect()
+    return total
 
 
 def read_and_plan(
@@ -2320,19 +2982,7 @@ import html
 from dataclasses import dataclass
 from pathlib import Path
 
-from docx import Document
-from docx.shared import Inches, Mm, Pt, RGBColor
-from PySide6.QtCore import QMarginsF
-from PySide6.QtGui import (
-    QFont,
-    QPageLayout,
-    QPageSize,
-    QPdfWriter,
-    QTextBlockFormat,
-    QTextCursor,
-    QTextDocument,
-    QTextFormat,
-)
+# python-docx and PySide6 PDF classes are imported lazily inside write_docx/write_pdf.
 
 
 FORMAT_DOCX = "docx"
@@ -2423,7 +3073,7 @@ DEFAULT_MARGIN_MM = 18.0
 MAX_MARGIN_MM = 60.0
 
 # Colour for the small notes under an entry heading (word count, timestamps).
-DOCX_NOTE_COLOR = RGBColor(0x5A, 0x5A, 0x5A)
+DOCX_NOTE_COLOR_RGB = (0x5A, 0x5A, 0x5A)
 
 
 class ExportError(Exception):
@@ -2543,12 +3193,24 @@ def _sorted(entries: list[DiaryEntry], order: str) -> list[DiaryEntry]:
 # ------------------------------------------------------------------ entry
 
 
+def _materialize_stream(selected: list[DiaryEntry], entry_loader):
+    """Yield full DiaryEntry objects lazily when an entry_loader is provided."""
+    for entry in selected:
+        if entry_loader is not None and not entry.body_loaded:
+            loaded = entry_loader(entry.id)
+            yield loaded if loaded is not None else entry
+        else:
+            yield entry
+
+
 def export_diary(
     path: Path | str,
     entries,
     options: ExportOptions | None = None,
+    entry_loader=None,
 ) -> ExportResult:
-    """Write ``entries`` to ``path`` in the format ``options`` asks for."""
+    """Write ``entries`` to ``path``; streams one entry at a time when
+    ``entry_loader`` is provided so large exports keep memory usage low."""
     options = options or ExportOptions()
     if options.fmt not in FORMATS:
         raise ExportError(f"Unknown export format: {options.fmt!r}")
@@ -2560,6 +3222,14 @@ def export_diary(
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    total_entries = len(selected)
+    total_words = sum(entry.word_count for entry in selected)
+    stream = (
+        list(_materialize_stream(selected, entry_loader))
+        if options.fmt == FORMAT_PDF
+        else _materialize_stream(selected, entry_loader)
+    )
+
     writer = {
         FORMAT_DOCX: write_docx,
         FORMAT_PDF: write_pdf,
@@ -2567,7 +3237,15 @@ def export_diary(
     }[options.fmt]
 
     try:
-        writer(target, selected, options)
+        if options.fmt in (FORMAT_DOCX, FORMAT_CSV):
+            writer(
+                target,
+                stream,
+                options,
+                summary_override=_summary_text(selected, options),
+            )
+        else:
+            writer(target, stream, options)
     except ExportError:
         raise
     except OSError as exc:
@@ -2578,8 +3256,8 @@ def export_diary(
     return ExportResult(
         path=target,
         fmt=options.fmt,
-        entries=len(selected),
-        words=sum(entry.word_count for entry in selected),
+        entries=total_entries,
+        words=total_words,
     )
 
 
@@ -2613,8 +3291,25 @@ def _font_size(options: ExportOptions) -> int:
 # -------------------------------------------------------------------- csv
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value: str | int) -> str | int:
+    """Neutralize spreadsheet formula injection, including leading whitespace."""
+    if isinstance(value, str) and value:
+        stripped = value.lstrip(" ")
+        if value[0] in _CSV_FORMULA_PREFIXES or (
+            stripped and stripped[0] in _CSV_FORMULA_PREFIXES
+        ) or value[0] == "\n":
+            return "'" + value
+    return value
+
+
 def write_csv(
-    path: Path, entries: list[DiaryEntry], options: ExportOptions
+    path: Path,
+    entries,
+    options: ExportOptions,
+    summary_override: str | None = None,  # noqa: ARG001
 ) -> Path:
     """One row per entry, RFC 4180 quoting, UTF-8 with a BOM for Excel."""
     delimiter = options.delimiter
@@ -2625,12 +3320,16 @@ def write_csv(
     if not columns:
         raise ExportError("Choose at least one column to export.")
 
+    _precreate_restricted_file(path)
     with open(path, "w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle, delimiter=delimiter)
         if options.header:
             writer.writerow([CSV_LABELS[column] for column in columns])
         for entry in entries:
-            writer.writerow([_csv_value(entry, column) for column in columns])
+            writer.writerow(
+                [_sanitize_csv_cell(_csv_value(entry, column)) for column in columns]
+            )
+    _restrict_file_permissions(path)
     return path
 
 
@@ -2652,9 +3351,17 @@ def _csv_value(entry: DiaryEntry, column: str) -> str | int:
 
 
 def write_docx(
-    path: Path, entries: list[DiaryEntry], options: ExportOptions
+    path: Path,
+    entries,
+    options: ExportOptions,
+    summary_override: str | None = None,
 ) -> Path:
     """Write a Word document that MyDiary's own importer can read back."""
+    from docx import Document
+
+    if summary_override is None and not isinstance(entries, list):
+        entries = list(entries)
+
     document = Document()
     family = _font_stack(options)[0]
     size = _font_size(options)
@@ -2670,7 +3377,8 @@ def write_docx(
     if title:
         document.add_heading(title, level=0)
     if options.include_summary:
-        _add_docx_note(document, _summary_text(entries, options), options)
+        summary = summary_override if summary_override is not None else _summary_text(entries, options)
+        _add_docx_note(document, summary, options)
 
     for index, entry in enumerate(entries):
         heading = document.add_heading(_entry_heading(entry), level=2)
@@ -2693,11 +3401,15 @@ def write_docx(
             paragraph = document.add_paragraph(line)
             paragraph.paragraph_format.space_after = Pt(0)
 
+    _precreate_restricted_file(path)
     document.save(str(path))
+    _restrict_file_permissions(path)
     return path
 
 
 def _style_docx(document, name: str, family: str, size: int, bold: bool | None = None) -> None:
+    from docx.shared import Pt
+
     try:
         style = document.styles[name]
     except KeyError:
@@ -2710,11 +3422,15 @@ def _style_docx(document, name: str, family: str, size: int, bold: bool | None =
     fonts = properties.get_or_add_rFonts()
     # Word picks a different typeface for each script unless all four are set;
     # a Chinese title in an Arial-only document is exactly what that looks like.
+    from docx.oxml.ns import qn
+
     for attribute in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
         fonts.set(qn(attribute), family)
 
 
 def _set_docx_page(section, options: ExportOptions) -> None:
+    from docx.shared import Inches, Mm
+
     if options.page_size == PAGE_LETTER:
         section.page_width = Inches(8.5)
         section.page_height = Inches(11)
@@ -2730,11 +3446,13 @@ def _set_docx_page(section, options: ExportOptions) -> None:
 
 
 def _add_docx_note(document, text: str, options: ExportOptions) -> None:
+    from docx.shared import Pt, RGBColor
+
     paragraph = document.add_paragraph()
     run = paragraph.add_run(text)
     run.italic = True
     run.font.size = Pt(max(MIN_FONT_SIZE, _font_size(options) - 1))
-    run.font.color.rgb = DOCX_NOTE_COLOR
+    run.font.color.rgb = RGBColor(*DOCX_NOTE_COLOR_RGB)
 
 
 def _entry_heading(entry: DiaryEntry) -> str:
@@ -2750,6 +3468,10 @@ def write_pdf(
     path: Path, entries: list[DiaryEntry], options: ExportOptions
 ) -> Path:
     """Render the diary with Qt's PDF writer; no external PDF library needed."""
+    from PySide6.QtCore import QMarginsF
+    from PySide6.QtGui import QFont, QPageLayout, QPageSize, QPdfWriter, QTextDocument
+
+    _precreate_restricted_file(path)
     writer = QPdfWriter(str(path))
     writer.setResolution(300)
     writer.setCreator(APP_NAME)
@@ -2779,6 +3501,7 @@ def write_pdf(
     if options.page_break:
         _apply_pdf_page_breaks(document)
     document.print_(writer)
+    _restrict_file_permissions(path)
     return path
 
 
@@ -2805,7 +3528,8 @@ def _pdf_html(entries: list[DiaryEntry], options: ExportOptions) -> str:
     return "\n".join(parts)
 
 
-def _apply_pdf_page_breaks(document: QTextDocument) -> None:
+def _apply_pdf_page_breaks(document) -> None:
+    from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat
     """Start every entry after the first on a fresh page.
 
     Qt's HTML importer maps ``<h2>`` to a heading block rather than giving us a
@@ -2880,112 +3604,6 @@ __all__ = [
 
 
 # --------------------------------------------------------------------------
-# screenshot.py
-# --------------------------------------------------------------------------
-
-"""Render the main window and the analysis dialog to PNG files.
-
-Needs a real display: run with  python screenshot.py <output-dir>
-(pyqtgraph's scene rendering is not safe under QT_QPA_PLATFORM=offscreen).
-"""
-
-
-import sys
-import tempfile
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from PySide6.QtWidgets import QApplication  # noqa: E402
-
-
-SAMPLES = [
-    (
-        "2026-09-26",
-        "A rainy afternoon",
-        "It started raining without warning, so I stayed in with a hot coffee "
-        "and finally finished the last chapter of the novel.\n\nStrangely calm "
-        "mood today.",
-    ),
-    (
-        "2026-09-20",
-        "First day at work",
-        "New environment, plenty of people and processes to learn. "
-        "My colleagues seem easy to get along with.",
-    ),
-    (
-        "2026-09-14",
-        "An old friend I had not seen in ages",
-        "Dinner with my university roommate, and we ended up talking about all "
-        "those late nights writing reports.\nTime really flies.",
-    ),
-    (
-        "2026-08-30",
-        "End of the summer",
-        "The wind by the sea was cool. Back to the city tomorrow.",
-    ),
-    (
-        "2026-08-02",
-        "Report deadline",
-        "Left it until the last day again. Should start earlier next time.\n"
-        "Stressful, but it is done.",
-    ),
-    (
-        "2025-12-31",
-        "Last day of the year",
-        "Still at the studio wrapping things up. Hope next year goes smoothly.",
-    ),
-    (
-        "2025-06-18",
-        "Moving house",
-        "Three days of sorting boxes, and every book finally has a shelf.",
-    ),
-]
-
-
-def screenshot_main(argv: list[str] | None = None) -> int:
-    from ui import MainWindow, apply_theme
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] == "--screenshot":
-        args = args[1:]
-    out_dir = Path(args[0] if args else APP_DIR).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    app = QApplication.instance() or QApplication([])
-    app.setApplicationName("MyDiary")
-    apply_theme(app)
-
-    root = Path(tempfile.mkdtemp(prefix="mydiary-shot-"))
-    storage = LocalStorage(root)
-    for date, title, body in SAMPLES:
-        storage.save(DiaryEntry(date=date, title=title, body=body))
-
-    window = MainWindow(storage)
-    window.show()
-    app.processEvents()
-    window.grab().save(str(out_dir / "main_window.png"))
-    print("wrote", out_dir / "main_window.png")
-
-    window.open_analysis()
-    analysis = window._analysis
-    analysis.show()
-    app.processEvents()
-    analysis.grab().save(str(out_dir / "analysis_year.png"))
-    print("wrote", out_dir / "analysis_year.png")
-
-    analysis.granularity_combo.setCurrentIndex(
-        analysis.granularity_combo.findData("day")
-    )
-    app.processEvents()
-    analysis.grab().save(str(out_dir / "analysis_day.png"))
-    print("wrote", out_dir / "analysis_day.png")
-
-    analysis.close()
-    window.close()
-    return 0
-
-
-# --------------------------------------------------------------------------
 # main.py
 # --------------------------------------------------------------------------
 
@@ -2997,8 +3615,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+# PySide6 is imported lazily inside unlock_storage() and main().
 
 
 UNLOCK_TITLE = "Unlock MyDiary"
@@ -3006,17 +3623,11 @@ MAX_ATTEMPTS = 3
 
 
 def unlock_storage(storage: LocalStorage, parent=None) -> bool:
-    """Ask for the password until the data key is in memory.
-
-    Returns ``False`` when the user gives up, so the caller can exit cleanly
-    instead of opening a window full of unreadable entries. ``parent`` is the
-    window to sit in front of, or ``None`` before there is one.
-    """
+    """Ask for the password until the data key is in memory."""
+    from PySide6.QtWidgets import QMessageBox
     from ui import MODE_UNLOCK, run_password_dialog
+
     for _attempt in range(MAX_ATTEMPTS):
-        # The parent is a QWidget, and the main window does not exist yet at
-        # startup. Passing the QApplication here makes QDialog reject the
-        # argument, so the unlock dialog is parentless then.
         password, _new = run_password_dialog(parent, MODE_UNLOCK)
         if password is None:
             return False
@@ -3031,9 +3642,10 @@ def unlock_storage(storage: LocalStorage, parent=None) -> bool:
 
 
 def main() -> int:
-    # Must happen before any widget is built: on a zh_CN/zh_TW system Qt renders
-    # date digits as CJK compatibility ideographs instead of "2026-09-26".
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
     from ui import MainWindow, apply_locale, apply_theme
+
     apply_locale()
     QApplication.setAttribute(Qt.AA_DontUseNativeMenuBar, True)
     app = QApplication(sys.argv)
@@ -3054,6 +3666,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if "--screenshot" in sys.argv:
-        raise SystemExit(screenshot_main(sys.argv[1:]))
     raise SystemExit(main())
